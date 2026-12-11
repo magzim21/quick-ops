@@ -1,0 +1,2168 @@
+#!/usr/bin/env bash
+# push-gate: a push is refused unless the tests it needs passed on exactly the commit pushed: the repository's full
+# suite, or, where the repository keeps a list (.githooks/push-gate.yaml), the tests of the folders the push changed
+# (Max, 2026-10-26, Notion task «Every repo with tests refuses a push without a full test pass on the exact commit»:
+# 215 of 311 fix commits since 2026-10-08 fixed lines younger than 24 h; 28 of 61 CI turns to red came from the pushed
+# commit itself). README "push-gate". Each repository keeps a copy of this file as .githooks/push-gate (push-gate-install
+# writes it) and a .githooks/pre-push of two lines that names its full suite:
+#   exec "$(dirname "$0")/push-gate" "$@" -- npm test
+#
+#   push-gate REMOTE URL -- CMD...       git's pre-push: stdin <local ref> <local sha> <remote ref> <remote sha>; every
+#                                        branch pushed gets its tests run in a temporary worktree of its exact commit
+#   push-gate --test [REV] -- CMD...     the same run without a push (default REV: HEAD), with the files changed since
+#                                        origin's default branch; a pass makes the next push with the same plan instant
+#   push-gate --plan [REV] [-- CMD...]   what a push of REV would run and why, file by file; runs nothing
+#   push-gate --show-config [-- CMD...]  the gate that decides (path, version), the python3 used, the PUSH_GATE_*
+#                                        overrides, how many test runs may run at once and where that number comes
+#                                        from, the suite and every value of the list with its line or "default"
+#   push-gate --init-list                writes the commented template .githooks/push-gate.yaml (no rule yet)
+#   push-gate --count-rules              how many rules the checkout's list holds, read as a push reads it (for
+#                                        push-gate-install --status); ? when it cannot tell
+#   push-gate --released                 the released gate a copy would hand a push to: "v<N> <path>" (exit 0), or why
+#                                        there is none (exit 1)
+#   push-gate --version                  prints GATE_VERSION
+#   push-gate --help                     this text
+# Inside a repository the same flags go through its hook: .githooks/pre-push --plan, --show-config, --init-list.
+#
+# One gate everywhere (v9, 2026-11-12; Max: «what is the root cause? … provide a permanent solution»: 27 of 33 repos
+# never got v8, because each needed its own commit): a repository's copy hands every push to the released gate,
+# ~/scripts/push-gate, when that link resolves inside the release folder (~/.local/share/utilities/release, where
+# lochost release push-gate keeps it since the gate's own repository, codelawcorp/push-gate, 2026-12-07) and its GATE_VERSION is this copy's or higher (v9 copies: higher only). The copy reads git's
+# input first and gives the released gate the same arguments and input; that gate's exit is final: 0 passes, anything
+# else refuses (no second try by the copy). A copy alone (a fresh clone, PUSH_GATE_LOCAL=1, a release older than the
+# copy) reads no list, says so and runs the full suite.
+# Why the same version hands over too (agent decision, 2026-11-12): a copy is written from the released gate
+# (push-gate-install), so its version equals the release's on the day it is written; if only a higher version took the
+# push, such a copy would decide alone, with no list, until the next gate version.
+#
+# The list (v10-v11, 2026-11-12, after six full runs of 133-148 browser tests for a change to one stand-alone page of
+# lead-pancakes; the agent proposed: run only the tests a change can break, check the tools before the tests, never
+# test the same files twice; Max: «include that into my previous question», the one about the root cause and a
+# permanent fix). <repo>/.githooks/push-gate.yaml, read from the commit pushed with python3 and PyYAML:
+#   format: 1
+#   tools: [playwright-chromium]                    # built in; or {name: jq, check: "jq --version", fix: "brew install
+#                                                   # jq", fix_by: anyone}: checked in about 1 s before anything runs
+#   every_push: [make test]                         # commands every push that runs rules also runs, first
+#   rules:
+#     - name: Google Ads proposal page
+#       paths: [docs/artifacts/google-ads-proposal-prototype/**]
+#       tests: ["make build && npm run test:e2e -- e2e/proposal-print.spec.mjs"]
+#       tools: [playwright-chromium]
+#   no_tests: ["*.md"]                              # paths that need nothing beyond every_push
+# A pattern is a path from the repository root; * matches any characters, / included; nothing else is special; no
+# negation. A command is one line and works alone in a clean checkout. Refused before anything runs, by key and line:
+# an unknown key, a wrong type, an unknown tool, a rule without tests, a pattern that matches no file of the commit, an
+# unquoted leading *. A file of comments only is no list.
+# How a push is decided: its changed files are `git diff --name-only --no-renames <origin's commit of the branch>
+# <the commit pushed>` (v8 counted against every remote branch, so after the backup push nothing counted). A new
+# branch, a forced push or an origin commit this clone lacks: the full suite. Then, per file, the first that fits:
+#   the list itself, .githooks/**, a package.json, a lock file          -> the full suite
+#   matched by rules                                                    -> those rules
+#   matched by no_tests                                                 -> nothing more when it is a note (.md .txt
+#                                                                          .pdf or an image, not *.test.* or *.spec.*);
+#                                                                          any other file there: the full suite
+#   anything else                                                       -> the full suite
+# One file that asks for the full suite: the suite of .githooks/pre-push alone. Otherwise every_push, then each touched
+# rule's tests, each command once, cheapest first (v18), stopping at the first failure; gitleaks scans the pushed
+# commits. No list (or python3 without PyYAML, or a list of another format): the full suite for every file.
+# Nothing is ever guessed from a file's name (project-standards ps-31: Max, 2026-10-28, never by changed files, because
+# one page also feeds shared sweeps; Max, 2026-11-12, by a repo's own list, the shared sweeps in every_push): a file
+# the list does not cover runs the full suite, and a list with rules needs a test in its repository
+# (push-gate-list.test.*) that fails when a test outside a rule reads the rule's paths (agent text, 2026-11-12).
+# Tools first: before the worktree, the tools of the touched rules (before a full suite: all of them) are checked; a
+# missing one refuses at once with the command that installs it. Every run says what it runs, what it leaves out and
+# why; GitHub's CI still runs everything.
+#
+# A pass is recorded by tree and plan (<git common dir>/push-gate/plans-passed/<tree hash>, one line per passed plan:
+# `full <suite>` or `rules <the commands in order>`): the same plan on the same files is not run again, a full pass
+# covers any plan, a rule plan's pass never covers the full suite, and a retry reruns the whole plan. The folder passed/
+# of v8 and older is not read. The live bar's ~remaining comes from the last pass of the same plan.
+# The worktree borrows the dependency folders of the checkout that pushes (node_modules beside each
+# package.json whose package-lock.json is equal, .terraform, .venv); a changed lock file gets `npm ci` there instead.
+# A push from a linked worktree (an agent's <repo>/.claude/worktrees/<topic>) borrows each .terraform, .venv or venv
+# it lacks from the repository's main checkout (v21).
+# A push to backup/<topic> runs no test: it is a copy of commits not yet on the default branch, never merged
+# (~/.claude/CLAUDE.md "Repos and branches"; Max, 2026-10-27: «всегда делай бэкапы в ремот, используя бранчи»), and
+# unfinished work must back up even while its tests fail. gitleaks scans its commits that no remote branch holds yet;
+# a secret found, or gitleaks missing ($PUSH_GATE_GITLEAKS, default gitleaks), refuses it. A broken list in a backup
+# only warns.
+# Each run gets two free TCP ports, PORT and E2E_PORT (two, not one: a suite whose test files run at once may listen on
+# both; codelawcorp/photographer did, EADDRINUSE under v6), and its own TMPDIR inside its temporary folder, removed with
+# it, so two agents pushing at once never share a dev server port or temp files (project-standards ps-31; Notion task
+# «Photographer: push gate gives each run a free port and its own TMPDIR», 2026-11-02). A port is reserved in
+# $TMPDIR/push-gate-ports/<port> (mkdir is atomic) until the run ends; a reservation whose gate died is taken over.
+# A hung test is stopped (v17, 2026-11-17; Notion task «push-gate: a test that stays silent for 10 minutes is
+# stopped»): on 2026-11-14 one hung utilities test (0.35 s of CPU in 16 minutes, a headless Chrome under it) held 20
+# pushes of 6 repositories in the push queue for over 25 minutes, and on 2026-11-16 one notion-task-graph test held
+# the only test slot for 43 minutes. While a test command runs, the gate looks every 5 s at its log and at the CPU of
+# its process group and every process under it (by parent: a browser in a session of its own counts). When for
+# `silent_minutes` (~/.config/push-gate/config.yaml, read by test-turn; default 10) the log did not grow and the
+# processes used under 1% of one core, it stops them (TERM, then KILL after 5 s), refuses the push naming the test it
+# was in (the last `[i/n] CMD` line of tests/run_tests.py, or the last line printed) and frees its test slot.
+# Never `git push --no-verify` (~/.claude/CLAUDE.md "Commits").
+# v18 (2026-11-17, project-standards ps-44: test prudently): a rule plan becomes the full suite when the newest full pass
+# of the repository is older than full_every_hours (list key; 0 = never, the default since v26), so a break a list misses is found
+# within a day; every test command gets PUSH_GATE_BASE and PUSH_GATE_SHA (what the gate compared), so a repository's
+# own map of tools to tests can pick them; after a failed command, when testruns says every test that failed is known
+# to be flaky (failed and passed on one commit within 14 days), that command runs once more (flaky-retries.tsv).
+# A rule plan runs every_push first, then its rule tests cheapest first by their last pass (command-seconds.tsv).
+# v19 (2026-11-17): a push whose branch moved on origin while it waited is refused before its tests ("Origin's branch
+# moved while the push waited" below).
+# v20 (2026-11-20, Max: «there must be a scheduler, not `pushes` managing themselves»): a gate no longer counts the
+# queue; it registers its ticket and waits until the heavy tests scheduler (`test-turn --scheduler`) grants it a slot. The
+# scheduler re-reads `slots` every half second, so a change reaches the pushes already waiting ("One heavy tests scheduler").
+# v22 (2026-11-25, Notion task «utilities: push-gate gives each run a TMPDIR short enough for a unix socket on macOS»):
+# a run's TMPDIR is its own /tmp/pg.XXXXXX (14 characters), no longer <per-user temp>/push-gate.<repo>.XXXXXX/TMPDIR
+# (88 characters on Max's Mac). A Terraform provider opens its unix socket in TMPDIR and macOS allows 104 bytes for a
+# socket path, so `terraform test` failed under the gate ("Unrecognized remote plugin message"; repo-as-a-code carried a
+# workaround in its pre-push). $tmp/TMPDIR is a link to it, so cleanup and the sweep of left-behind folders remove both.
+# v23 (2026-11-30, Notion task «push-gate: the next push of a repository gets its test slot only after the push ahead of
+# it has reached GitHub»; Max: «where the push gate queue per project does come into play?»): the heavy tests scheduler
+# grants no slot to a push of a remote while an earlier push of that remote tests or is still being sent ("One push of a
+# repository at a time" below), and a push whose origin commit this clone lacks is refused before any test ("Fetch
+# first" below).
+# v24 (2026-11-30, Notion task «push-gate: a push with no test to run still takes its turn in the push queue, so it never
+# lands during another push's tests»; Max: «how would you fix the queue so no run tests are wasted because smth pushed
+# already.»): a push with no test to run takes a turn that needs no test slot ("A push with no test to run" below).
+# v25 (2026-12-07; Max: «It should reload after every successfully tested commit.»): a gate that passes runs
+# "local-apps reload --hook", so every local app whose code changed is restarted ("Reload after a tested commit" below).
+# v26 (2026-12-07; Max, on the daily full run: «Too many conditions. Need to simplify that.», then «I don't want this
+# anymore»): full_every_hours defaults to 0, so a push runs only the tests its change needs; a repository that wants a
+# daily full run sets the key in its list. The gate still runs everything when it cannot tell which tests a change needs.
+# v27 (2026-12-08; Max: «Logic changes must automatically trigger existing app builds»): on a push, the reload of v25
+# waits until the "git push" ended (local-apps reload --hook --after-pid), so an app that runs a release of origin/prod
+# (local-apps' app-release) gets the commit just tested, not the one before it.
+# v28 (2026-12-07; Max, on the refusal for a missing tool: «Just install.»): a missing tool is installed (its fix; the
+# test browser with PLAYWRIGHT_SKIP_BROWSER_GC=1, so no other project's browser is deleted) and checked again; the push is
+# refused only when it is still missing.
+# v29 (2026-12-07; Max: «I want such occasions to be recorded somewhere to analyze wasted testing efforts»): one line
+# per test time lost or saved goes to ~/.local/state/push-gate/waste.tsv ("Wasted test time" below).
+# v30 (2026-12-08): a silence the Mac slept through is not a hang ("A sleep is not a hang" below).
+# v31 (2026-12-08; Max: «controlled by push-gate, so it writes results regardless of repo individual configuration»):
+# every test command's results go to testruns' database ("Every test run is recorded" below).
+# v32 (2026-12-09; Max, on the empty Repository and Commit of the row "Testing now" at push-gate.localhost: «Колонки
+# пустые по тому айтему, который сейчас тестируется. fix!»): a ticket rewritten at each step keeps its repo and commit.
+# Tests: tests/test_push_gate.py (PG1-PG62).
+GATE_VERSION=32
+set -u
+# The whole script is one { } block: bash parses all of it before the first line runs, so a git pull or an edit that
+# rewrites this file during a push never mixes two versions (~/.claude/CLAUDE.md "Long-running scripts"; on 2026-10-26
+# an edit during a run made a passing suite end in "elapsed: unbound variable"). Test PG17.
+{
+
+ZERO=0000000000000000000000000000000000000000
+DEP_DIRS=".terraform .venv venv"
+
+die() { echo "push-gate: $*" >&2; exit 2; }
+
+short() { case "$1" in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
+real() {   # real PATH: the file PATH names with every link resolved; fails when there is none
+  local p=$1 n=0 d
+  while [ -L "$p" ] && (( n++ < 40 )); do
+    d=$(dirname "$p"); p=$(readlink "$p")
+    case "$p" in /*) ;; *) p="$d/$p" ;; esac
+  done
+  [ -e "$p" ] || return 1
+  d=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+  printf '%s/%s\n' "$d" "$(basename "$p")"
+}
+gate_version() { sed -n 's/^GATE_VERSION=\([0-9][0-9]*\)$/\1/p' "$1" 2>/dev/null | head -n 1; }
+
+# --- one gate everywhere ---------------------------------------------------------------------------------------------
+self=$(real "$0") || self=$0
+role=released; case "$self" in */.githooks/push-gate) role=copy ;; esac
+rel_link=${PUSH_GATE_RELEASED:-$HOME/scripts/push-gate}
+rel_root=${PUSH_GATE_RELEASE_ROOT:-$HOME/.local/share/utilities/release}
+rel_path="" rel_ver="" rel_why=""
+find_released() {   # sets rel_path and rel_ver, or rel_why: why no released gate can take a push
+  local root
+  rel_path=$(real "$rel_link") || { rel_path=""; rel_why="$(short "$rel_link") is missing"; return 1; }
+  root=$(cd "$rel_root" 2>/dev/null && pwd -P) || root=$rel_root
+  case "$rel_path" in
+    "$root"/*) ;;
+    *) rel_why="$(short "$rel_link") is outside the release folder $(short "$rel_root") (it is $(short "$rel_path"))"; return 1 ;;
+  esac
+  case "$rel_path" in */.githooks/push-gate) rel_why="$(short "$rel_path") is a repository's copy, not a released gate"; return 1 ;; esac
+  [ -x "$rel_path" ] || { rel_why="$(short "$rel_path") is not executable"; return 1; }
+  rel_ver=$(gate_version "$rel_path")
+  [ -n "$rel_ver" ] || { rel_why="$(short "$rel_path") names no GATE_VERSION"; return 1; }
+}
+
+case "${1:-}" in
+  --version) echo "$GATE_VERSION"; exit 0 ;;
+  --released)
+    if find_released; then echo "v$rel_ver $rel_path"; exit 0; fi
+    echo "none: $rel_why"; exit 1 ;;
+esac
+
+input=""                                             # git's lines, read before anything else can drain them
+# Read: git's lines go on through a pipe or < <(...), never a here-string (<<<): bash 3.2, macOS's, writes a here-string
+# to a temp file, and on a full disk ("cannot create temp file for here document", 2026-11-12, 1.4 GiB free) the loop
+# read nothing, so the gate saw no branch and let the push through untested. Test PG42.
+case "${1:-}" in ''|-*) ;; *) input=$(cat) ;; esac
+
+handed=${PUSH_GATE_HANDED_BY:-}; unset PUSH_GATE_HANDED_BY   # the copy that handed over; never passed on to the tests
+alone=""                                             # a copy that decides itself says why
+if [ "$role" = copy ]; then
+  if [ "${PUSH_GATE_LOCAL:-}" = 1 ]; then alone="PUSH_GATE_LOCAL=1"
+  elif ! find_released; then alone=$rel_why
+  elif (( rel_ver < GATE_VERSION )); then alone="the released gate $(short "$rel_link") is v$rel_ver, older than this copy"
+  else
+    echo "push-gate: copy v$GATE_VERSION hands this push to v$rel_ver ($(short "$rel_path"))" >&2
+    export PUSH_GATE_HANDED_BY="v$GATE_VERSION $self"
+    trap : INT TERM HUP                              # the released gate reports a stop; this copy only passes its exit on
+    case "${1:-}" in
+      -*) "$rel_path" "$@" ;;
+      *) printf '%s\n' "$input" | "$rel_path" "$@" ;;   # a pipe: a here-string needs a temp file (see "Read")
+    esac
+    rc=$?
+    case $rc in
+      0|1|130) ;;
+      *) echo "push-gate: REFUSED: the released gate broke (exit $rc, $(short "$rel_path")); PUSH_GATE_LOCAL=1 git push runs this repo's copy" >&2 ;;
+    esac
+    exit $rc
+  fi
+fi
+
+turns=${PUSH_GATE_TURNS:-$HOME/.local/state/push-gate/turns}
+slots=1 slots_src="the default 1"
+read_slots() {   # how many test runs may run at once: `slots` of the config, read by test-turn; 1 = refused (said why)
+  local tt out rc
+  tt=$(dirname "$self")/test-turn
+  [ -x "$tt" ] || tt=${PUSH_GATE_TEST_TURN:-$HOME/scripts/test-turn}
+  if [ ! -x "$tt" ]; then
+    slots=1 slots_src="the default 1 (no test-turn beside this gate nor at $(short "${PUSH_GATE_TEST_TURN:-$HOME/scripts/test-turn}"): the config is not read)"
+    return 0
+  fi
+  out=$("$tt" --slots 2>/dev/null); rc=$?               # stdout only: the first run also writes the default config
+  if (( rc != 0 )); then
+    out=$("$tt" --slots 2>&1 >/dev/null)
+    {
+      echo "push-gate: REFUSED: the config of the test queue is broken, so the gate cannot tell how many test runs may"
+      echo "  run at once on this Mac. Fix it and push again ($(short "$tt") --show-config says what it reads):"
+      printf '  %s\n' "$out"
+    } >&2
+    return 1
+  fi
+  case "$out" in
+    ''|*[!0-9]*) slots=1 slots_src="the default 1 ($(short "$tt") --slots printed \"${out:0:60}\")" ;;
+    *) slots=$out slots_src="slots of $(short "${PUSH_GATE_CONFIG:-$HOME/.config/push-gate/config.yaml}"), read by $(short "$tt") --slots" ;;
+  esac
+}
+
+usage="usage: push-gate REMOTE URL -- CMD... | --test [REV] -- CMD... | --plan [REV] [-- CMD...] | --show-config [-- CMD...] | --init-list | --count-rules | --released | --version | --help"
+mode=hook rev=HEAD push_remote="" push_url=""
+case "${1:-}" in
+  --help|-h) awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$self"; exit 0 ;;
+  --test|--plan) mode=${1#--}; shift; [ "${1:-}" != "--" ] && [ $# -gt 0 ] && { rev=$1; shift; } ;;
+  --show-config) mode=config; shift ;;
+  --init-list) mode=init; shift ;;
+  --count-rules) mode=count; shift ;;
+  --) ;;
+  -*) die "$usage" ;;
+  *) push_remote=$1; shift                         # git passes the remote's name and its URL
+     if [ "${1:-}" != "--" ] && [ $# -gt 0 ]; then push_url=$1; shift; fi ;;
+esac
+cmd=()
+case "$mode" in
+  hook|test)
+    [ "${1:-}" = "--" ] || die "no test command: .githooks/pre-push must end with -- <the full test suite>"
+    shift
+    [ $# -gt 0 ] || die "no test command after --"
+    cmd=("$@") ;;
+  *) if [ "${1:-}" = "--" ]; then shift; cmd=("$@"); fi ;;
+esac
+suite=""                                             # the full suite as text, quoted the way a shell takes it
+for a in ${cmd[@]+"${cmd[@]}"}; do
+  case "$a" in ''|*[!A-Za-z0-9_./:=@%+-]*) a="'${a//\'/\'\\\'\'}'" ;; esac
+  suite="$suite${suite:+ }$a"
+done
+
+common=$(git rev-parse --path-format=absolute --git-common-dir) || exit 2
+top=$(git rev-parse --show-toplevel) || exit 2
+state="$common/push-gate"
+case "$mode" in hook|test) mkdir -p "$state/plans-passed" "$state/logs" || exit 2 ;; esac   # --plan and --show-config write nothing
+repo=$(basename "$(dirname "$common")")
+[ "$(basename "$common")" = ".git" ] || repo=$(basename "$common" .git)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_QUARANTINE_PATH GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+tty=0; [ -t 2 ] && tty=1
+cols=100
+if (( tty )); then
+  # The width is read from stderr, the stream the live lines go to. Not `tput cols 2>/dev/null`: tput reads the
+  # window size from ITS OWN stderr, so with stderr sent to /dev/null it answers the terminfo default, 80, whatever
+  # the terminal is — every live line was cut at 79 characters on Max's wide terminal (found 2026-11-16).
+  cols=$(stty size <&2 2>/dev/null | cut -d' ' -f2)
+  case "$cols" in ''|*[!0-9]*) cols=$(tput cols 2>&2) ;; esac
+  case "$cols" in ''|*[!0-9]*|0) cols=100 ;; esac
+fi
+
+hms() { local s=$1; printf '%dh%02dm%02ds' $((s / 3600)) $((s % 3600 / 60)) $((s % 60)); }
+title() { (( tty )) && printf '\033]0;push-gate · %s\007' "$1" >&2; return 0; }
+step() {   # step N M TEXT
+  echo "==> Step $1 of $2 · $3" >&2
+  title "Step $1 of $2 · $3"
+}
+
+drawn=0
+live_show() {   # redraw the live block in place (terminal only)
+  local out="" n=$# i
+  (( drawn > 0 )) && out=$'\033['"$drawn"'A'
+  for l in "$@"; do out="$out"$'\r\033[K'"${l:0:$((cols - 1))}"$'\n'; done
+  if (( drawn > n )); then
+    for ((i = n; i < drawn; i++)); do out="$out"$'\r\033[K\n'; done
+    out="$out"$'\033['"$((drawn - n))"'A'
+  fi
+  printf '%s' "$out" >&2
+  drawn=$n
+}
+live_end() { if (( tty )); then live_show "$1"; drawn=0; else echo "$1" >&2; fi; }
+
+bar() {   # bar PERCENT -> ████░░░░
+  local p=$1 w=24 f b="" i
+  f=$((p * w / 100))
+  for ((i = 0; i < w; i++)); do if (( i < f )); then b="${b}█"; else b="${b}░"; fi; done
+  printf '%s' "$b"
+}
+
+last_line() {   # the newest non-empty line of the log, without escapes
+  [ -s "$1" ] || return 0
+  # bytes, not characters (LC_ALL=C): the 600-byte tail may cut a multibyte character, which tr and sed refuse in a
+  # UTF-8 locale ("Illegal byte sequence", 2026-10-26); the cut character's bytes are dropped (iconv -c)
+  tail -c 600 "$1" | LC_ALL=C tr '\r' '\n' | LC_ALL=C sed -e $'s/\033\\[[0-9;?]*[A-Za-z]//g' \
+    | LC_ALL=C grep -v '^[[:space:]]*$' | tail -n 1 | iconv -c -f UTF-8 -t UTF-8 2>/dev/null
+}
+
+size_of() {   # size_of KIB -> "812 KB", "4.5 MB", "2.4 GB"
+  local k=$1
+  if (( k < 1024 )); then printf '%d KB' "$k"
+  elif (( k < 1048576 )); then printf '%d.%d MB' $((k / 1024)) $((k % 1024 * 10 / 1024))
+  else printf '%d.%d GB' $((k / 1048576)) $((k % 1048576 * 10 / 1048576)); fi
+}
+
+# Test folders that killed runs left behind (kill -9, a closed terminal, a Mac restart: no trap ran). Each holds a
+# checkout of the repository, often with installed packages: two of utilities held 4.5 GB on 2026-11-13 (Notion task
+# «push-gate removes the test folders that killed runs left behind»). At its start a push removes its own repository's
+# folders ($TMPDIR/push-gate.<repo>.XXXXXX) that are older than one hour and that no process uses: the gate that made it
+# (gate.pid) is gone, no process works inside it (lsof, its working folder) and no command line names it (ps). Another
+# repository's folders are left to its own pushes. A folder it cannot remove is named; the push goes on. Test PG43.
+# Since v22 a folder's tests' TMPDIR lives in /tmp/pg.XXXXXX, which its link TMPDIR names: it goes with the folder.
+sweep_left_behind() {
+  local base=${TMPDIR:-/tmp} d real pid cwds cmds old=() i n total=0 k when lt lk
+  base=${base%/}
+  for d in "$base/push-gate.$repo".??????; do
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    [ -n "$(find "$d" -maxdepth 0 -mmin +60 2>/dev/null)" ] || continue
+    old+=("$d")
+  done
+  (( ${#old[@]} )) || return 0
+  cwds=$(lsof -nP -d cwd -Fn 2>/dev/null) || cwds=""
+  [ -n "$cwds" ] || { echo "push-gate: lsof listed no process, so the test folders killed runs left behind stay" >&2; return 0; }
+  cmds=$(ps -A -o command= 2>/dev/null)
+  local free=()
+  for d in "${old[@]}"; do
+    pid=$(cat "$d/gate.pid" 2>/dev/null)
+    case "$pid" in ''|*[!0-9]*) ;; *) kill -0 "$pid" 2>/dev/null && continue ;; esac
+    real=$(cd "$d" 2>/dev/null && pwd -P) || continue
+    printf '%s\n' "$cwds" | awk -v a="n$d" -v b="n$real" '$0 == a || $0 == b || index($0, a "/") == 1 \
+      || index($0, b "/") == 1 { f = 1 } END { exit !f }' && continue
+    printf '%s\n' "$cmds" | grep -qF -e "$d" -e "$real" && continue
+    free+=("$d")
+  done
+  n=${#free[@]}
+  (( n )) || return 0
+  echo "push-gate: REMOVING $n test $( (( n == 1 )) && echo folder || echo folders) that killed runs left behind (older than 1 hour, no process uses them)" >&2
+  for ((i = 0; i < n; i++)); do
+    d=${free[i]}
+    when=$(stat -c '%y' "$d" 2>/dev/null | cut -c1-16)   # GNU first: there stat -f prints the file system, exit 0
+    [ -n "$when" ] || when=$(stat -f '%Sm' -t '%Y-%m-%d %H:%M' "$d" 2>/dev/null)
+    echo "  $((i + 1)) of $n: $d (last changed $when): measuring its size" >&2
+    k=$(du -sk "$d" 2>/dev/null | cut -f1); case "$k" in ''|*[!0-9]*) k=0 ;; esac
+    echo "  $((i + 1)) of $n: removing $(size_of "$k")" >&2
+    # its tests' TMPDIR (v22): /tmp/pg.XXXXXX, named by the link $d/TMPDIR; du above does not follow the link
+    lt=$(readlink "$d/TMPDIR" 2>/dev/null) || lt=""
+    case "$lt" in /tmp/pg.??????)
+      lk=$(du -sk "$lt" 2>/dev/null | cut -f1); case "$lk" in ''|*[!0-9]*) lk=0 ;; esac
+      k=$((k + lk)); rm -rf "$lt" 2>/dev/null ;; esac
+    if rm -rf "$d" 2>/dev/null && [ ! -e "$d" ]; then total=$((total + k))
+    else echo "  $((i + 1)) of $n: could not remove $d; the push goes on" >&2; fi
+  done
+  git -C "$top" worktree prune >/dev/null 2>&1
+  echo "push-gate: freed $(size_of "$total") of disk space" >&2
+}
+case "$mode" in hook|test) sweep_left_behind </dev/null ;; esac
+
+# --- the list reader (python3, PyYAML): reads .githooks/push-gate.yaml from the commit pushed -----------------------
+IFS= read -r -d '' HELPER <<'PYEOF'
+# The list reader of push-gate (python3 with PyYAML), run as: python3 -c "$HELPER" plan|tools|config ARGS...
+# It reads .githooks/push-gate.yaml from the commit pushed, never from the checkout.
+import functools, json, os, re, signal, subprocess, sys, time
+
+LIST = ".githooks/push-gate.yaml"
+FORMAT = 1
+KEYS = ("format", "tools", "every_push", "rules", "no_tests", "full_every_hours")
+FULL_EVERY = 0                  # hours: a rule plan becomes the full suite when the last full pass is older (v14);
+                                # 0 = never, the default since v26 (Max, 2026-12-07: «I don't want this anymore»)
+RULE_KEYS = ("name", "paths", "tests", "tools")
+TOOL_KEYS = ("name", "check", "fix", "fix_by")
+BUILTIN = ("playwright-chromium",)
+# Under no_tests only a note needs nothing more: any other file there (code, HTML, a Makefile, JSON, a test) still runs
+# the full suite. A list of notes, not of code, so a code extension nobody listed can never pass as a note.
+NOTES = (".md", ".txt", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+LOCKS = ("go.sum", "npm-shrinkwrap.json")
+LOCK_ENDS = (".lock", "-lock.json", "-lock.yaml", ".lockb", ".lock.hcl")
+STR, INT = "tag:yaml.org,2002:str", "tag:yaml.org,2002:int"
+CHILD = None
+
+
+class Invalid(Exception):
+    """The list breaks a rule of its format: errors is [(line, text)]."""
+    def __init__(self, errors):
+        Exception.__init__(self, "invalid list")
+        self.errors = sorted(errors)
+
+
+def git(top, *args):
+    p = subprocess.run(["git", "-C", top, "-c", "core.quotePath=false", *args], capture_output=True)
+    return p.stdout.decode("utf-8", "replace") if p.returncode == 0 else None
+
+
+def has_yaml():
+    try:
+        import yaml
+        return bool(yaml)
+    except ImportError:
+        return False
+
+
+def tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path.startswith(home + os.sep) else path
+
+
+@functools.lru_cache(maxsize=None)
+def rx(pattern):
+    """A pattern is a path from the repository root; * matches any characters, / included; nothing else is special."""
+    return re.compile("".join(".*" if c == "*" else re.escape(c) for c in re.sub(r"\*+", "*", pattern)) + r"\Z")
+
+
+def read_list(text, files, sha7):
+    """The list as a dict, None for a file of comments only; raises Invalid. A list of another format comes back with
+    only its format: its other keys are not judged."""
+    import yaml
+    errors = []
+
+    def line(node):
+        return node.start_mark.line + 1
+
+    def kind(node):
+        if isinstance(node, yaml.MappingNode):
+            return "a mapping"
+        if isinstance(node, yaml.SequenceNode):
+            return "a list"
+        tag = node.tag.rsplit(":", 1)[-1]
+        return {"str": "text", "int": "a number", "float": "a number", "bool": "true or false", "null": "empty"}.get(tag, tag)
+
+    def is_text(node):
+        return isinstance(node, yaml.ScalarNode) and node.tag == STR and node.value.strip() != "" and "\n" not in node.value
+
+    def strings(node, where, what):
+        if not isinstance(node, yaml.SequenceNode):
+            errors.append((line(node), f"`{where}` must be a list of {what}, it is {kind(node)}"))
+            return []
+        out = []
+        for item in node.value:
+            if is_text(item):
+                out.append((item.value, line(item)))
+            else:
+                errors.append((line(item), f"`{where}`: each of the {what} is one line of text, this one is "
+                               + (kind(item) if not (isinstance(item, yaml.ScalarNode) and item.tag == STR) else "empty or several lines")))
+        return out
+
+    def mapping(node, where, known):
+        out = {}
+        for k, v in node.value:
+            name = k.value if isinstance(k, yaml.ScalarNode) else "?"
+            if name not in known:
+                errors.append((line(k), f"unknown key `{name}`{where} (the keys: {', '.join(known)})"))
+            elif name in out:
+                errors.append((line(k), f"the key `{name}` is there twice{where}"))
+            else:
+                out[name] = (v, line(k))
+        return out
+
+    def patterns(node, where):
+        out = []
+        for value, ln in strings(node, where, "patterns"):
+            if value.startswith("!"):
+                errors.append((ln, f"`{where}`: `{value}`: no negation, a pattern only adds files"))
+            elif value.startswith("/"):
+                errors.append((ln, f"`{where}`: `{value}`: a pattern is a path from the repository root, without a leading /"))
+            elif not any(rx(value).match(f) for f in files):
+                errors.append((ln, f"`{where}`: `{value}` matches no file of {sha7}"))
+            else:
+                out.append((value, ln))
+        return out
+
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as e:
+        mark = getattr(e, "problem_mark", None) or getattr(e, "context_mark", None)
+        ln = mark.line + 1 if mark else 1
+        rows = text.splitlines()
+        src = rows[ln - 1] if 0 < ln <= len(rows) else ""
+        if re.search(r"(^|[\s\[,:-])\*", src.split("#", 1)[0]):
+            raise Invalid([(ln, 'a pattern that starts with * must be in quotes: "*.md" (YAML reads a bare * as a reference)')])
+        raise Invalid([(ln, "not YAML: " + str(getattr(e, "problem", None) or e))])
+    if root is None:
+        return None
+    if not isinstance(root, yaml.MappingNode):
+        raise Invalid([(line(root), f"the list must be keys ({', '.join(KEYS)}), it is {kind(root)}")])
+    top = mapping(root, "", KEYS)
+    cfg = {"format": None, "tools": {}, "tool_order": [], "every_push": [], "rules": [], "no_tests": [],
+           "full_every_hours": (FULL_EVERY, None), "lines": {k: ln for k, (_, ln) in top.items()}}
+
+    if "format" not in top:
+        errors.append((1, f"the key `format` is missing: a list starts with format: {FORMAT}"))
+    else:
+        v, ln = top["format"]
+        if isinstance(v, yaml.ScalarNode) and v.tag == INT and v.value.isdigit():
+            cfg["format"] = int(v.value)
+            if cfg["format"] != FORMAT:
+                return cfg
+        else:
+            errors.append((ln, f"`format` must be a number ({FORMAT}), it is {kind(v)}"))
+
+    if "tools" in top:
+        v, ln = top["tools"]
+        if not isinstance(v, yaml.SequenceNode):
+            errors.append((ln, f"`tools` must be a list of tools, it is {kind(v)}"))
+        for item in v.value if isinstance(v, yaml.SequenceNode) else []:
+            if isinstance(item, yaml.ScalarNode):
+                if item.value not in BUILTIN:
+                    errors.append((line(item), f"unknown tool `{item.value}` (built in: {', '.join(BUILTIN)}; "
+                                   "your own is {name, check, fix})"))
+                    continue
+                tool = {"name": item.value, "builtin": True, "line": line(item)}
+            elif isinstance(item, yaml.MappingNode):
+                m = mapping(item, " of a tool", TOOL_KEYS)
+                tool, ok = {"builtin": False, "line": line(item), "fix_by": "anyone"}, True
+                for key in ("name", "check", "fix"):
+                    if key not in m:
+                        errors.append((line(item), f"a tool needs `{key}`: {{name, check, fix}}"))
+                        ok = False
+                    elif not is_text(m[key][0]):
+                        errors.append((m[key][1], f"a tool's `{key}` is one line of text, it is {kind(m[key][0])}"))
+                        ok = False
+                    else:
+                        tool[key] = m[key][0].value
+                if "fix_by" in m:
+                    if is_text(m["fix_by"][0]) and m["fix_by"][0].value in ("anyone", "max"):
+                        tool["fix_by"] = m["fix_by"][0].value
+                    else:
+                        errors.append((m["fix_by"][1], "a tool's `fix_by` is anyone or max"))
+                        ok = False
+                if ok and tool["name"] in BUILTIN:
+                    errors.append((tool["line"], f"`{tool['name']}` is a built-in tool: name it alone, without check and fix"))
+                    ok = False
+                if not ok:
+                    continue
+            else:
+                errors.append((line(item), f"a tool is a built-in name or {{name, check, fix}}, this one is {kind(item)}"))
+                continue
+            if tool["name"] in cfg["tools"]:
+                errors.append((tool["line"], f"the tool `{tool['name']}` is there twice"))
+                continue
+            cfg["tools"][tool["name"]] = tool
+            cfg["tool_order"].append(tool["name"])
+
+    if "every_push" in top:
+        cfg["every_push"] = strings(top["every_push"][0], "every_push", "commands")
+
+    if "rules" in top:
+        v, ln = top["rules"]
+        if not isinstance(v, yaml.SequenceNode):
+            errors.append((ln, f"`rules` must be a list of rules ({{name, paths, tests}}), it is {kind(v)}"))
+        for i, item in enumerate(v.value if isinstance(v, yaml.SequenceNode) else []):
+            if not isinstance(item, yaml.MappingNode):
+                errors.append((line(item), f"rule {i + 1} must be {{name, paths, tests}}, it is {kind(item)}"))
+                continue
+            m = mapping(item, " of a rule", RULE_KEYS)
+            name = m["name"][0].value if "name" in m and is_text(m["name"][0]) else None
+            label = f'rule "{name}"' if name else f"rule {i + 1}"
+            rule = {"name": name or f"rule {i + 1}", "line": m["name"][1] if "name" in m else line(item),
+                    "paths": [], "tests": [], "tools": [], "lines": {k: ln for k, (_, ln) in m.items()}}
+            if name is None:
+                errors.append((rule["line"], f"{label} needs a `name` (one line of text)"))
+            elif any(r["name"] == name for r in cfg["rules"]):
+                errors.append((rule["line"], f"{label} is there twice"))
+            if "paths" not in m:
+                errors.append((line(item), f"{label} has no `paths`"))
+            else:
+                rule["paths"] = patterns(m["paths"][0], f"{label}: paths")
+                if isinstance(m["paths"][0], yaml.SequenceNode) and not m["paths"][0].value:
+                    errors.append((m["paths"][1], f"{label}: `paths` is empty"))
+            if "tests" not in m:
+                errors.append((line(item), f"{label} has no `tests`: a rule names the commands its paths need"))
+            else:
+                rule["tests"] = strings(m["tests"][0], f"{label}: tests", "commands")
+                if isinstance(m["tests"][0], yaml.SequenceNode) and not m["tests"][0].value:
+                    errors.append((m["tests"][1], f"{label}: `tests` is empty: a rule names the commands its paths need"))
+            if "tools" in m:
+                for value, tl in strings(m["tools"][0], f"{label}: tools", "tool names"):
+                    if value in cfg["tools"] or value in BUILTIN:
+                        rule["tools"].append(value)
+                    else:
+                        errors.append((tl, f"{label}: unknown tool `{value}` (not in `tools`, not built in: {', '.join(BUILTIN)})"))
+            cfg["rules"].append(rule)
+
+    if "no_tests" in top:
+        cfg["no_tests"] = patterns(top["no_tests"][0], "no_tests")
+
+    if "full_every_hours" in top:
+        v, ln = top["full_every_hours"]
+        if isinstance(v, yaml.ScalarNode) and v.tag == INT and v.value.isdigit():
+            cfg["full_every_hours"] = (int(v.value), ln)
+        else:
+            errors.append((ln, f"`full_every_hours` must be a whole number of hours (0: never), it is {kind(v)}"))
+
+    if errors:
+        raise Invalid(errors)
+    return cfg
+
+
+def all_tools(cfg):
+    out = list(cfg["tool_order"])
+    for r in cfg["rules"]:
+        out += [t for t in r["tools"] if t not in out]
+    return out
+
+
+def classify(cfg, path):
+    """What one changed file asks for, the first that fits: ("full", why) | ("rules", [rule, ...]) | ("none", line)."""
+    base = path.rsplit("/", 1)[-1]
+    if path == LIST:
+        return "full", "is the list itself"
+    if path.startswith(".githooks/"):
+        return "full", "is part of the gate (.githooks/)"
+    if base == "package.json":
+        return "full", "is a package.json"
+    if base in LOCKS or base.endswith(LOCK_ENDS):
+        return "full", "is a lock file"
+    hit = [r for r in cfg["rules"] if any(rx(p).match(path) for p, _ in r["paths"])]
+    if hit:
+        return "rules", hit
+    for p, ln in cfg["no_tests"]:
+        if rx(p).match(path):
+            if ".test." in base or ".spec." in base:
+                return "full", f"matches no_tests (`{p}`, line {ln}) but is a test"
+            if not base.lower().endswith(NOTES):
+                return "full", (f"matches no_tests (`{p}`, line {ln}) but is not a note (a note is .md, .txt, .pdf "
+                                "or an image)")
+            return "none", ln
+    return "full", "is in no rule"
+
+
+def ci_runs(top, sha):
+    """The GitHub workflows of the commit that run on a push, by file name."""
+    import yaml
+    names = []
+    for path in (git(top, "ls-tree", "-r", "--name-only", sha, ".github/workflows/") or "").splitlines():
+        if not path.endswith((".yml", ".yaml")):
+            continue
+        try:
+            doc = yaml.safe_load(git(top, "show", f"{sha}:{path}") or "")
+        except yaml.YAMLError:
+            continue
+        on = doc.get("on", doc.get(True)) if isinstance(doc, dict) else None      # YAML reads the key `on` as true
+        if on == "push" or (isinstance(on, (list, dict)) and "push" in on):
+            names.append(os.path.splitext(os.path.basename(path))[0])
+    return names
+
+
+def load_list(top, sha):
+    """(text or None, files of the commit)."""
+    text = git(top, "show", f"{sha}:{LIST}")
+    files = [f for f in (git(top, "ls-tree", "-r", "-z", "--name-only", sha) or "").split("\0") if f]
+    return text, files
+
+
+def invalid_lines(e):
+    return [f"  line {ln}: {msg}" for ln, msg in e.errors]
+
+
+def command_seconds(state):
+    """{command: seconds of its newest pass in a rule plan} from <state>/command-seconds.tsv (the gate appends one line
+    `command<TAB>seconds` after each passing rule command); an unreadable file or line is no measure."""
+    out = {}
+    try:
+        with open(os.path.join(state, "command-seconds.tsv")) as f:
+            for row in f:
+                c, _, secs = row.rstrip("\n").rpartition("\t")
+                if c and secs.isdigit():
+                    out[c] = int(secs)
+    except OSError:
+        pass
+    return out
+
+
+def cheapest_first(tests, seconds):
+    """The rule tests in the order they run: by the seconds of their newest pass, cheapest first; a command never
+    measured goes first (a new test sits nearest the change), ties keep the list's order."""
+    return sorted(tests, key=lambda c: seconds.get(c, -1))
+
+
+def newest_full(state):
+    """When the newest full pass of this repository was recorded (any tree, any suite), as epoch seconds; None if none."""
+    import calendar
+    newest, folder = None, os.path.join(state, "plans-passed")
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return None
+    for name in names:
+        try:
+            with open(os.path.join(folder, name)) as f:
+                for row in f:
+                    q = row.split("\t")
+                    if len(q) >= 2 and q[0].startswith("full "):
+                        try:
+                            t = calendar.timegm(time.strptime(q[1], "%Y-%m-%dT%H:%M:%SZ"))
+                        except ValueError:
+                            continue
+                        newest = t if newest is None or t > newest else newest
+        except OSError:
+            continue
+    return newest
+
+
+def utc(t):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t))
+
+
+def testruns_db():
+    """The database of testruns (magzim21/utilities README "testruns"): $PUSH_GATE_TESTRUNS_DB, else `db` of
+    ~/.config/testruns/config.yaml, else ~/.local/state/testruns/runs.db."""
+    if os.environ.get("PUSH_GATE_TESTRUNS_DB"):
+        return os.environ["PUSH_GATE_TESTRUNS_DB"]
+    try:
+        import yaml
+        with open(os.path.expanduser("~/.config/testruns/config.yaml")) as f:
+            db = (yaml.safe_load(f) or {}).get("db")
+        if db:
+            return os.path.expanduser(db)
+    except Exception:
+        pass
+    return os.path.expanduser("~/.local/state/testruns/runs.db")
+
+
+def flaky(argv):
+    """flaky SHA SINCE: exit 0 and one line per test when every test that failed on SHA in a run started at or after
+    SINCE (testruns' time format) is known to be flaky: within FLAKY_DAYS, on one commit, it both failed and passed in
+    runs before SINCE. Exit 1 with the reason otherwise (no results recorded, or a test that never flaked)."""
+    import sqlite3
+    sha, since = argv
+    db = testruns_db()
+    if not os.path.isfile(db):
+        print(f"testruns holds no database ({tilde(db)})")
+        return 1
+    days = int(os.environ.get("PUSH_GATE_FLAKY_DAYS") or 14)
+    window = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - days * 86400))
+    try:
+        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        failed = con.execute("""select distinct r.project, x.test_id, x.name from results x join runs r on r.id = x.run_id
+                                where r.commit_sha = ? and r.started_at >= ? and x.status = 'failed'""",
+                             (sha, since)).fetchall()
+        if not failed:
+            print("testruns recorded no failed test of this run (its runner does not report to testruns)")
+            return 1
+        known, unknown = [], []
+        for project, test_id, name in failed:
+            hit = con.execute("""select f.commit_sha from results x join runs f on f.id = x.run_id
+                                 where f.project = ? and x.test_id = ? and x.status = 'failed' and f.commit_sha is not null
+                                   and f.started_at >= ? and f.started_at < ?
+                                   and exists (select 1 from results y join runs p on p.id = y.run_id
+                                               where p.project = f.project and y.test_id = x.test_id and y.status = 'passed'
+                                                 and p.commit_sha = f.commit_sha and p.started_at < ?)
+                                 limit 1""", (project, test_id, window, since, since)).fetchone()
+            (known if hit else unknown).append(f"{project}: {name}" + (f" (failed and passed on {hit[0][:7]})" if hit else ""))
+    except sqlite3.Error as e:
+        print(f"testruns could not be read ({e})")
+        return 1
+    if unknown:
+        print(f"{len(unknown)} failed test{'s' if len(unknown) != 1 else ''} never flaked in {days} days: " + "; ".join(unknown[:5]))
+        return 1
+    print("\n".join(known))
+    return 0
+
+
+def plan(argv):
+    top, sha, base, base_why, base_name, who, suite, mode, machine, state, full_plan, timeout = argv
+    sha7, human, mach = sha[:7], [], []
+
+    def check_first(cfg, line, names):
+        """Before a push or --test run: the plan's line for plans-passed, and the check of its tools unless that plan,
+        or the full suite, already passed on these files (one process: the list is read once)."""
+        mach.append("plan\t" + line)
+        if mode not in ("hook", "test") or not names:
+            return
+        tree = (git(top, "rev-parse", sha + "^{tree}") or "").strip()
+        try:
+            with open(os.path.join(state, "plans-passed", tree)) as f:
+                if any(row.split("\t", 1)[0] in (line, full_plan) for row in f):
+                    return
+        except OSError:
+            pass
+        rc, out, unknown = check_tools(top, cfg, names, float(timeout))
+        mach.append(f"toolrc\t{rc}")
+        mach.extend("toolout\t" + o for o in out)
+        mach.extend("toolunknown\t" + u for u in unknown)
+
+    def done(code=0):
+        with open(machine, "w") as f:
+            f.write("".join(line + "\n" for line in mach))
+        if human:
+            print("\n".join(human))
+        return code
+
+    def full(why, tools=(), cfg=None):
+        mach.append("kind\tfull")
+        mach.extend("tool\t" + t for t in tools)
+        human.append(f"RUNS the full suite (`{suite}`). Why: {why}")
+        if cfg is not None:
+            check_first(cfg, full_plan, list(tools))
+
+    text, files = load_list(top, sha)
+    if text is None:
+        if mode != "backup":
+            human.append(f"{who} · no list in {sha7}")
+            full(f"this repo has no {LIST}")
+        return done()
+    if not has_yaml():
+        if mode != "backup":
+            human.append(f"{who} · list: {LIST} of {sha7}, not read: {sys.executable} has no PyYAML "
+                         f"({sys.executable} -m pip install pyyaml)")
+            full("the list could not be read.")
+        return done()
+    try:
+        cfg = read_list(text, files, sha7)
+    except Invalid as e:
+        if mode == "backup":
+            human.append(f"push-gate: WARNING: {LIST} of {sha7} is not valid (a backup lands anyway; a push to any other "
+                         "branch is refused until it is fixed):")
+            human.extend(invalid_lines(e))
+            return done()
+        human.append(f"push-gate: REFUSED: {LIST} of {sha7} is not valid. Nothing was tested.")
+        human.extend(invalid_lines(e))
+        human.append("  Fix the list in a new commit; .githooks/pre-push --plan checks it without a push.")
+        return done(1)
+    if mode == "backup":
+        return done()
+    if cfg is None:
+        human.append(f"{who} · no list in {sha7} ({LIST} holds only comments)")
+        full(f"this repo has no list: {LIST} holds only comments")
+        return done()
+    if cfg["format"] != FORMAT:
+        human.append(f"{who} · list: {LIST} of {sha7}, not read: it has format {cfg['format']}, this gate reads format {FORMAT}")
+        full("the list could not be read.")
+        return done()
+
+    human.append(f"{who} · list: {LIST} of {sha7}")
+    tools = all_tools(cfg)
+    if not base:
+        full(base_why + ".", tools, cfg)
+        return done()
+    changed = [f for f in (git(top, "diff", "-z", "--name-only", "--no-renames", base, sha) or "").split("\0") if f]
+    if not changed:
+        full(f"no file differs from {base_name}.", tools, cfg)
+        return done()
+    classes = [(f,) + classify(cfg, f) for f in changed]
+    fulls = [(f, why) for f, k, why in classes if k == "full"]
+    table = []
+    if mode == "plan":
+        table.append(f"Compared with {base_name}: {len(changed)} changed file{'s' if len(changed) != 1 else ''}")
+        for f, k, what in classes[:60]:
+            if k == "full":
+                table.append(f"  {f}: FULL, it {what}")
+            elif k == "rules":
+                table.append(f"  {f}: " + ", ".join(f'rule "{r["name"]}" (line {r["line"]})' for r in what))
+            else:
+                table.append(f"  {f}: no_tests (line {what})")
+        if len(classes) > 60:
+            table.append(f"  (+{len(classes) - 60} more)")
+    if fulls:
+        f, why = fulls[0]
+        full(f"{f} {why}" + (f" (+{len(fulls) - 1} more)" if len(fulls) > 1 else "") + ".", tools, cfg)
+        human.extend(table)
+        if mode == "plan" and tools:
+            human.append("Tools a push checks first: " + ", ".join(tools))
+        return done()
+
+    every, every_ln = cfg["full_every_hours"]
+    every_src = f"full_every_hours: {every}, line {every_ln}" if every_ln else f"full_every_hours: {every}, the default"
+    last_full = newest_full(state) if every else None
+    if every and (last_full is None or time.time() - last_full > every * 3600):
+        when = ("no full pass of this repository is recorded yet" if last_full is None
+                else f"the last full pass of this repository was {(time.time() - last_full) / 3600:.0f} h ago "
+                     f"({utc(last_full)})")
+        full(f"{when}, and the full suite runs at least every {every} h ({every_src}), so a change no rule "
+             "foresaw is still caught within a day.", tools, cfg)
+        human.extend(table)
+        return done()
+
+    hit = [r for r in cfg["rules"] if any(k == "rules" and r in what for _, k, what in classes)]
+    cmds = []
+    for c, _ in cfg["every_push"] + [t for r in hit for t in r["tests"]]:
+        if c not in cmds:
+            cmds.append(c)
+    # every_push first, in the list's order (a list may build there what the rule tests use); the rule tests after it,
+    # cheapest first by their last pass, so a break is found as early as possible (v17). The plan's text (plans-passed,
+    # plan-seconds) keeps the list's order, so a new measure never makes a passed plan look new.
+    secs = command_seconds(state)
+    head = [c for c in cmds if c in {c for c, _ in cfg["every_push"]}]
+    order = head + cheapest_first([c for c in cmds if c not in head], secs)
+    need = []
+    for r in hit:
+        need += [t for t in r["tools"] if t not in need]
+    mach.append("kind\trules")
+    mach.append("base\t" + base)
+    mach.extend("cmd\t" + c.replace("\t", " ") for c in order)
+    mach.extend("tool\t" + t for t in need)
+    groups = [(sum(1 for _, k, what in classes if k == "rules" and r in what), f'rule "{r["name"]}" (line {r["line"]})')
+              for r in hit]
+    none = sum(1 for _, k, _ in classes if k == "none")
+    if none:
+        # the line of each no_tests pattern that matched, not the line of the key
+        lns = sorted({what for _, k, what in classes if k == "none"})
+        groups.append((none, f"no_tests (line {lns[0]})" if len(lns) == 1
+                       else "no_tests (lines " + ", ".join(map(str, lns)) + ")"))
+    n = len(changed)                       # distinct files: one file in two rules counts once here
+    if n == 1:
+        cover = "the changed file is in " + " and ".join(label for _, label in groups)
+    elif len(groups) == 1:
+        cover = ("both changed files are" if n == 2 else f"all {n} changed files are") + f" in {groups[0][1]}"
+    else:
+        cover = f"the {n} changed files are covered: " + ", ".join(f"{c} by {label}" for c, label in groups)
+    runs = ci_runs(top, sha)
+    if len(runs) == 1:
+        ci = f"GitHub's run {runs[0]} runs it."
+    elif runs:
+        ci = f"GitHub's runs {', '.join(runs)} run it."
+    else:
+        ci = "No GitHub workflow of this commit runs on a push."
+    if cmds:
+        human.append(f"RUNS {len(cmds)} command{'s' if len(cmds) != 1 else ''}: " + "; ".join(order))
+        if len(order) - len(head) > 1:
+            human.append("ORDER: every_push first, then the rule tests cheapest first by their last pass: "
+                         + "; ".join(f"{c} ({secs[c]} s)" if c in secs else f"{c} (not measured yet)"
+                                     for c in order[len(head):]) + ".")
+    else:
+        human.append("RUNS no test: no rule is touched and every_push is empty.")
+    nxt = (f" The next full run: the first push after {utc(last_full + every * 3600)} ({every_src})." if every
+           else " No full run is due here: full_every_hours is 0.")
+    human.append(f"NOT RUN HERE: the rest of the full suite (`{suite}`). Why: {cover}. {ci}{nxt}")
+    human.extend(table)
+    if mode == "plan" and need:
+        human.append("Tools a push checks first: " + ", ".join(need))
+    check_first(cfg, "rules" + "".join((" " if i == 0 else " ;; ") + c.replace("\t", " ") for i, c in enumerate(cmds)), need)
+    return done()
+
+
+def playwright_chromium(top):
+    """("ok" | "missing" | "unknown", detail, folder of the node_modules): is the Chromium that this checkout's
+    Playwright wants in the browser cache? Reads two files; runs nothing (never `npx playwright`)."""
+    listed = [p for p in (git(top, "ls-files", "-z", "--", "package.json", "*/package.json") or "").split("\0") if p]
+    for d in [os.path.join(top, os.path.dirname(p)) for p in sorted(listed, key=len)] or [top]:
+        if os.path.isfile(os.path.join(d, "node_modules", "playwright-core", "browsers.json")):
+            break
+    else:
+        return "unknown", f"not checked: no node_modules/playwright-core in {tilde(top)}", top
+    d = os.path.normpath(d)
+    try:
+        with open(os.path.join(d, "node_modules", "playwright-core", "browsers.json")) as f:
+            want = {b["name"]: b["revision"] for b in json.load(f)["browsers"]
+                    if b["name"] in ("chromium", "chromium-headless-shell")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unknown", f"not checked: {tilde(d)}/node_modules/playwright-core/browsers.json is not readable", d
+    cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or ""
+    if cache == "0":
+        cache = os.path.join(d, "node_modules", "playwright-core", ".local-browsers")
+    elif not cache:
+        cache = os.path.expanduser("~/Library/Caches/ms-playwright" if sys.platform == "darwin" else "~/.cache/ms-playwright")
+    names = [f"{name.replace('-', '_')}-{rev}" for name, rev in sorted(want.items())]
+    missing = [n for n in names if not os.path.isdir(os.path.join(cache, n))]
+    if missing:
+        return "missing", f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not in {tilde(cache)}", d
+    return "ok", ", ".join(names), d
+
+
+def check_tools(top, cfg, names, timeout):
+    """(0 | 1, the lines to print, built-in tools that could not be checked in this checkout)."""
+    global CHILD
+    good, unknown = [], []
+    for name in names:
+        tool = cfg["tools"].get(name) or {"name": name, "builtin": True}
+        if tool["builtin"]:
+            state, detail, where = playwright_chromium(top)
+            if state == "missing":
+                ok, how = install_browser(where)
+                state, detail, where = playwright_chromium(top)
+                if state == "missing":
+                    return 1, [browser_refusal(detail, where, how)], unknown
+                good.append(f"{name} installed")
+            if state == "unknown":
+                unknown.append(name)
+            good.append(f"{name} ({detail})")
+            continue
+        CHILD = subprocess.Popen(tool["check"], shell=True, cwd=top, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            out, _ = CHILD.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(CHILD.pid, signal.SIGKILL)
+            CHILD.wait()
+            return 1, [f"push-gate: REFUSED: the check of the tool {name} (`{tool['check']}`) did not answer in {timeout:g} s "
+                       f"(the Mac's load: {os.getloadavg()[0]:.1f} on {os.cpu_count()} cores). Nothing was tested."], unknown
+        rc, CHILD = CHILD.returncode, None
+        if rc:
+            # Max, 2026-12-07, on the refusal for a missing tool: «Just install.» The gate runs the tool's fix, then checks
+            # again; it refuses only when the tool is still missing.
+            print(f"push-gate: the tool {name} is missing (`{tool['check']}`: exit {rc}); installing it: {tool['fix']}",
+                  file=sys.stderr, flush=True)
+            frc = subprocess.run(tool["fix"], shell=True, cwd=top, stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                                 stderr=sys.stderr).returncode
+            again = subprocess.run(tool["check"], shell=True, cwd=top, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if again.returncode:
+                last = [ln for ln in again.stdout.decode("utf-8", "replace").splitlines() if ln.strip()][-1:]
+                return 1, [f"push-gate: REFUSED: the tool {name} is missing (`{tool['check']}`: exit {again.returncode}"
+                           + (f", {last[0].strip()[:160]}" if last else "")
+                           + f"), and installing it (`{tool['fix']}`, exit {frc}) did not bring it back. Nothing was tested."], unknown
+            good.append(f"{name} installed")
+            continue
+        good.append(name)
+    return 0, ["push-gate: tools ok: " + ", ".join(good)], unknown
+
+
+BROWSER_INSTALL = "PLAYWRIGHT_SKIP_BROWSER_GC=1 npx playwright install chromium"
+
+
+def install_browser(where):
+    """Installs the test browser this checkout's Playwright wants (Max, 2026-12-07: «Just install.»). GC is skipped, so
+    an install never deletes another project's browsers: the reason an install was once Max's step (project-standards
+    ps-31.29). Returns (ok, the command run)."""
+    print(f"push-gate: the test browser is missing; installing it: cd {where} && {BROWSER_INSTALL}", file=sys.stderr, flush=True)
+    rc = subprocess.run(BROWSER_INSTALL, shell=True, cwd=where, stdin=subprocess.DEVNULL, stdout=sys.stderr,
+                        stderr=sys.stderr).returncode
+    return rc == 0, f"cd {where} && {BROWSER_INSTALL} (exit {rc})"
+
+
+def browser_refusal(detail, where, how):
+    return (f"push-gate: REFUSED: the test browser is missing ({detail}), and installing it ({how}) did not bring it back. "
+            "Nothing was tested.")
+
+
+def browser(argv):
+    """The second look at playwright-chromium, in the test worktree after its packages were installed there: the
+    pushing checkout had no node_modules, so the first look could not tell which browser this Playwright wants."""
+    wt, top = argv
+    state, detail, where = playwright_chromium(wt)
+    if state == "missing":
+        ok, how = install_browser(where)
+        state, detail, where = playwright_chromium(wt)
+        if state == "missing":
+            print(browser_refusal(detail, where, how))
+            return 1
+    print(f"push-gate: tools ok in the test worktree: playwright-chromium ({detail})")
+    return 0
+
+
+def rules(argv):
+    """How many rules the list of the checkout holds, read as the gate reads it: a number, or ? when it cannot tell."""
+    top = argv[0]
+    try:
+        with open(os.path.join(top, LIST)) as f:
+            text = f.read()
+    except OSError:
+        print(0)
+        return 0
+    if not has_yaml():
+        print("?")
+        return 0
+    files = [f for f in (git(top, "ls-files", "-z") or "").split("\0") if f]
+    try:
+        cfg = read_list(text, files, "checkout")
+        print(len(cfg["rules"]) if cfg else 0)
+    except Invalid:
+        import yaml
+        try:
+            doc = yaml.safe_load(text)
+        except yaml.YAMLError:
+            print("?")
+            return 0
+        got = doc.get("rules") if isinstance(doc, dict) else None
+        print(len(got) if isinstance(got, list) else ("?" if got else 0))
+    return 0
+
+
+def config(argv):
+    top, sha, rev = argv
+    sha7 = sha[:7]
+    text, files = load_list(top, sha)
+    if text is None:
+        print(f"list: none in {sha7} ({rev}): every push runs the full suite")
+        return 0
+    if not has_yaml():
+        print(f"list: {LIST} of {sha7} ({rev}), not read: {sys.executable} has no PyYAML ({sys.executable} -m pip install pyyaml)")
+        return 0
+    try:
+        cfg = read_list(text, files, sha7)
+    except Invalid as e:
+        print(f"list: {LIST} of {sha7} ({rev}) is not valid: a push is refused")
+        print("\n".join(invalid_lines(e)))
+        return 1
+    if cfg is None:
+        print(f"list: none in {sha7} ({rev}): {LIST} holds only comments; every push runs the full suite")
+        return 0
+    if cfg["format"] != FORMAT:
+        print(f"list: {LIST} of {sha7} ({rev}), not read: it has format {cfg['format']}, this gate reads format {FORMAT}")
+        return 0
+    rows = []
+
+    def row(key, value, src):
+        rows.append((key, value, src))
+
+    def count(pattern):
+        n = sum(1 for f in files if rx(pattern).match(f))
+        return f"{pattern}  ({n} file{'s' if n != 1 else ''})"
+
+    row("format", str(cfg["format"]), f"line {cfg['lines']['format']}")
+    if cfg["tool_order"]:
+        for i, name in enumerate(cfg["tool_order"]):
+            t = cfg["tools"][name]
+            what = f"{name} (built in)" if t["builtin"] else f"{name}: check `{t['check']}`, fix `{t['fix']}`, fix_by {t['fix_by']}"
+            row("tools" if i == 0 else "", what, f"line {t['line']}")
+    else:
+        row("tools", "(none: nothing is checked before the tests)", "default")
+    if cfg["every_push"]:
+        for i, (c, ln) in enumerate(cfg["every_push"]):
+            row("every_push" if i == 0 else "", c, f"line {ln}")
+    else:
+        row("every_push", "(none)", "default")
+    if cfg["rules"]:
+        for r in cfg["rules"]:
+            row("rules", f'"{r["name"]}"', f"line {r['line']}")
+            for p, ln in r["paths"]:
+                row("  paths", count(p), f"line {ln}")
+            for c, ln in r["tests"]:
+                row("  tests", c, f"line {ln}")
+            if r["tools"]:
+                row("  tools", ", ".join(r["tools"]), f"line {r['lines']['tools']}")
+            else:
+                row("  tools", "(none)", "default")
+    else:
+        row("rules", "(none: every push runs the full suite)", "default")
+    if cfg["no_tests"]:
+        for i, (p, ln) in enumerate(cfg["no_tests"]):
+            row("no_tests" if i == 0 else "", count(p), f"line {ln}")
+    else:
+        row("no_tests", "(none: no path is free of tests)", "default")
+    every, every_ln = cfg["full_every_hours"]
+    row("full_every_hours", f"{every}" + (": a rule plan runs the full suite when the last full pass is older"
+                                          if every else ": never (rule plans only)"),
+        f"line {every_ln}" if every_ln else "default")
+    print(f"list: {LIST} of {sha7} ({rev})")
+    wide = min(max(len(v) for _, v, _ in rows), 90)
+    for key, value, src in rows:
+        print(f"  {key:<11} {value:<{wide}}  {src}")
+    return 0
+
+
+def main():
+    try:
+        return {"plan": plan, "config": config, "browser": browser, "rules": rules, "flaky": flaky}[sys.argv[1]](sys.argv[2:])
+    except KeyboardInterrupt:
+        if CHILD is not None:
+            try:
+                os.killpg(CHILD.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        return 130
+
+
+sys.exit(main())
+PYEOF
+IFS= read -r -d '' PYVERSION <<'PYEOF'
+import sys
+v = sys.version.split()[0]
+try:
+    import yaml
+    print("Python " + v + ", PyYAML " + yaml.__version__)
+except ImportError:
+    print("Python " + v + ", no PyYAML: " + sys.executable + " -m pip install pyyaml")
+PYEOF
+IFS= read -r -d '' TEMPLATE <<'YAMLEOF'
+# .githooks/push-gate.yaml: which tests a push must run. The push gate (codelawcorp/push-gate README) reads it
+# from the commit pushed. Without this file every push runs the full suite of .githooks/pre-push; so does every push
+# that changes a file no rule below covers, this file, .githooks/, a package.json or a lock file.
+# Check it:  .githooks/pre-push --show-config   (every value and its line)
+#            .githooks/pre-push --plan          (what a push of HEAD would run, file by file)
+# A pattern is a path from the repository root; * matches any characters, / included; a pattern that starts with *
+# needs quotes ("*.md"); no negation. Every pattern must match a file of the commit. A command is one line and must
+# work alone in a clean checkout. A list with rules needs its test in this repository (push-gate-list.test.*): it
+# fails when a rule's paths no longer hold every file its tests read.
+
+# The format of this file. This gate reads 1.
+format: 1
+
+# Tools the tests need, checked in about 1 s before anything runs. Built in: playwright-chromium (the test browser of
+# this checkout's Playwright). Your own: {name: jq, check: "jq --version", fix: "brew install jq", fix_by: anyone}
+# (the gate runs fix when check fails, then checks again; fix_by is read but changes nothing since v28).
+# tools: [playwright-chromium]
+
+# Commands every push that runs rules also runs, first (the quick tests).
+# every_push: [make test]
+
+# One rule per part of the repository with tests of its own. A push whose changed files are all covered by rules and
+# no_tests runs every_push and the tests of the rules it touched, in this order, each command once.
+# rules:
+#   - name: Proposal page
+#     paths: [docs/artifacts/proposal/**]
+#     tests: ["npm run test:e2e -- e2e/proposal.spec.mjs"]
+#     tools: [playwright-chromium]
+
+# Paths that need no test beyond every_push (notes). Only a note passes here: .md, .txt, .pdf or an image (.png .jpg
+# .jpeg .gif .webp .svg), never *.test.* or *.spec.*. Any other file here (code, HTML, JSON, a Makefile) runs the full
+# suite.
+# no_tests: ["*.md"]
+
+# Hours after which a push that would run only rules runs the full suite instead, so a change no rule foresaw is
+# caught within a day. Default 24; 0: never (only when another run, e.g. GitHub's, runs the full suite every day).
+# full_every_hours: 24
+YAMLEOF
+TEMPLATE=${TEMPLATE%$'\n'}
+
+# --- what to test --------------------------------------------------------------------------------------------------
+LIST=.githooks/push-gate.yaml
+py=${PUSH_GATE_PYTHON:-python3}
+helper() { "$py" -c "$HELPER" "$@"; }
+if [ "$mode" = count ]; then helper rules "$top"; exit $?; fi
+pre_line=$(grep -n 'push-gate" "\$@" -- ' "$top/.githooks/pre-push" 2>/dev/null | head -n 1)
+suite_src="the command line"
+if [ -n "$pre_line" ]; then
+  [ -n "$suite" ] || suite=${pre_line#*push-gate\" \"\$@\" -- }
+  suite_src=".githooks/pre-push line ${pre_line%%:*}"
+fi
+full_plan=${suite//$'\t'/ }; full_plan="full $full_plan"   # the full suite's plan, as plans-passed records it
+shown=$(short "$self")
+if [ "$role" = released ] && find_released && [ "$rel_path" = "$self" ]; then shown=$(short "$rel_link"); fi
+who="push-gate v$GATE_VERSION ($shown)"
+
+if [ "$mode" = init ]; then
+  if [ -e "$top/$LIST" ]; then
+    echo "push-gate: $top/$LIST exists already: nothing written (.githooks/pre-push --show-config prints it)" >&2; exit 1
+  fi
+  { mkdir -p "$top/.githooks" && printf '%s\n' "$TEMPLATE" > "$top/$LIST"; } || exit 2
+  echo "push-gate: wrote $top/$LIST: a commented template with format 1 and no rule yet, so every push still runs the full suite."
+  echo "  Add rules, then check them: .githooks/pre-push --show-config and .githooks/pre-push --plan."
+  echo "  Commit the list together with its test (push-gate-list.test.*: push-gate-install --status names a list without one)."
+  exit 0
+fi
+
+silent=600 silent_src="the default 10 minutes"
+read_silent() {   # how long a test command may print nothing and use almost no CPU: `silent_minutes` of the config,
+                  # read by test-turn; PUSH_GATE_SILENT_SECONDS overrides it (the tests use a few seconds). Never refuses:
+                  # a broken config already refused in read_slots, and a gate inside another gate's tests reads no slots
+  local tt out
+  case "${PUSH_GATE_SILENT_SECONDS:-}" in
+    '') ;;
+    *[!0-9]*|0) echo "push-gate: PUSH_GATE_SILENT_SECONDS must be a whole number of at least 1, not '$PUSH_GATE_SILENT_SECONDS': the config's value is used" >&2 ;;
+    *) silent=$PUSH_GATE_SILENT_SECONDS silent_src="the environment (PUSH_GATE_SILENT_SECONDS=$PUSH_GATE_SILENT_SECONDS)"; return 0 ;;
+  esac
+  tt=$(dirname "$self")/test-turn
+  [ -x "$tt" ] || tt=${PUSH_GATE_TEST_TURN:-$HOME/scripts/test-turn}
+  if [ ! -x "$tt" ]; then
+    silent=600 silent_src="the default 10 minutes (no test-turn beside this gate nor at $(short "$tt"): the config is not read)"
+    return 0
+  fi
+  out=$("$tt" --silent-minutes 2>/dev/null)
+  case "$out" in
+    ''|*[!0-9]*|0) silent=600 silent_src="the default 10 minutes ($(short "$tt") --silent-minutes answered \"${out:0:60}\": an older test-turn or a broken config)" ;;
+    *) silent=$((out * 60)) silent_src="silent_minutes: $out of $(short "${PUSH_GATE_CONFIG:-$HOME/.config/push-gate/config.yaml}"), read by $(short "$tt") --silent-minutes" ;;
+  esac
+}
+
+ov() {   # ov NAME DEFAULT: one override, with where its value comes from
+  if [ -n "${!1+x}" ]; then echo "  $1=${!1}  (environment)"; else echo "  $1: not set  (default: $2)"; fi
+}
+if [ "$mode" = config ]; then
+  sha=$(git rev-parse --verify -q "HEAD^{commit}") || die "HEAD is no commit"
+  echo "gate: push-gate v$GATE_VERSION, $self"
+  if [ -n "$handed" ]; then echo "  it decides: this repo's copy ($handed) handed over to it"
+  elif [ -n "$alone" ]; then echo "  it decides alone, as this repo's copy ($alone): a copy alone reads no list and runs the full suite"
+  else echo "  it decides: run directly, not through a repo's copy"; fi
+  echo "suite: ${suite:-none} ($suite_src)"
+  echo "overrides:"
+  ov PUSH_GATE_LOCAL "the released gate decides unless it is older than the copy"
+  ov PUSH_GATE_RELEASED "$HOME/scripts/push-gate"
+  ov PUSH_GATE_RELEASE_ROOT "$HOME/.local/share/utilities/release"
+  ov PUSH_GATE_PYTHON "python3"
+  ov PUSH_GATE_TOOL_TIMEOUT "10: seconds a tool's check may stay silent"
+  ov PUSH_GATE_GITLEAKS "gitleaks"
+  ov PUSH_GATE_TURNS "$HOME/.local/state/push-gate/turns: the tickets of the runs that wait for a free test slot"
+  ov PUSH_GATE_TEST_TURN "$HOME/scripts/test-turn, beside this gate first: it reads the config's slots"
+  ov PLAYWRIGHT_BROWSERS_PATH "Playwright's own cache folder"
+  ov PUSH_GATE_ORIGIN_SECONDS "60: seconds between two looks at origin's branches while a push waits for its turn"
+  ov PUSH_GATE_SILENT_SECONDS "the config's silent_minutes: how long a test may print nothing and use no CPU"
+  read_slots || exit 1
+  echo "test runs at once on this Mac: $slots ($slots_src)"
+  read_silent
+  echo "a test silent for $(hms "$silent") is stopped as hung ($silent_src)"
+  pypath=$(command -v "$py" 2>/dev/null) || pypath=""
+  if [ -z "$pypath" ]; then echo "python3: $py not found: no list can be read, every push runs the full suite"; exit 0; fi
+  echo "python3: $pypath ($("$py" -c "$PYVERSION" 2>&1))"
+  if [ -n "$alone" ]; then echo "list: not read (a copy alone reads no list)"; exit 0; fi
+  helper config "$top" "$sha" HEAD; exit $?
+fi
+
+shas=() bases=() whys=() bnames=() backups=() fetch_first=()
+add_item() {   # add_item SHA BASE WHY-NO-BASE BASE-NAME: one commit to test and the commit its files are compared with
+  local i
+  for ((i = 0; i < ${#shas[@]}; i++)); do [ "${shas[i]}" = "$1" ] && [ "${bases[i]}" = "$2" ] && return; done
+  shas+=("$1") bases+=("$2") whys+=("$3") bnames+=("$4")
+}
+b_base="" b_why="" b_name=""
+base_of_push() {   # base_of_push LOCAL-SHA REMOTE-SHA REMOTE-REF: origin's commit of the branch, when the push builds on it
+  local br=${3#refs/heads/}
+  b_base="" b_why="" b_name="origin's $br (${2:0:7})"
+  if [ "$2" = "$ZERO" ]; then b_why="$br is a new branch on origin, with nothing to compare it with"
+  elif ! git cat-file -e "$2^{commit}" 2>/dev/null; then b_why="origin's commit ${2:0:7} of $br is not in this clone (git fetch first)"
+    fetch_first+=("$br ${2:0:7}")
+  elif ! git merge-base --is-ancestor "$2" "$1" 2>/dev/null; then b_why="origin's commit ${2:0:7} of $br is not an ancestor of ${1:0:7} (a forced push)"
+  else b_base=$2; fi
+}
+base_of_rev() {   # base_of_rev SHA: origin's default branch, for --test and --plan
+  local ref b
+  b_base="" b_why="" b_name=""
+  ref=$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || ref=""
+  if [ -z "$ref" ]; then
+    for b in prod main master; do
+      if git rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null 2>&1; then ref="refs/remotes/origin/$b"; break; fi
+    done
+  fi
+  if [ -z "$ref" ]; then b_why="this clone knows no default branch of origin (origin/HEAD, origin/prod, origin/main, origin/master)"; return; fi
+  b=$(git rev-parse "$ref"); b_name="${ref#refs/remotes/} (${b:0:7})"
+  if git merge-base --is-ancestor "$b" "$1" 2>/dev/null; then b_base=$b
+  else b_why="${ref#refs/remotes/} (${b:0:7}) is not an ancestor of ${1:0:7}: rebase first"; fi
+}
+if [ "$mode" = test ] || [ "$mode" = plan ]; then
+  sha=$(git rev-parse --verify -q "$rev^{commit}") || die "$rev is no commit"
+  [ -n "$suite" ] || die "no suite: give it after --, or run .githooks/pre-push --plan"
+  base_of_rev "$sha"
+  add_item "$sha" "$b_base" "$b_why" "$b_name"
+else
+  while read -r _lref lsha rref rsha; do
+    [ -n "$lsha" ] || continue
+    [ "$lsha" = "$ZERO" ] && continue                 # a deleted branch has no commit to test
+    case "$rref" in
+      refs/heads/backup/*) backups+=("$lsha") ;;      # a copy, never merged: gitleaks only, no test
+      refs/heads/*) base_of_push "$lsha" "${rsha:-$ZERO}" "$rref"; add_item "$lsha" "$b_base" "$b_why" "$b_name" ;;
+    esac
+  done < <(printf '%s\n' "$input")
+fi
+# The git push this hook runs under (v23): the nearest process above the gate whose command is `git … push …` (the
+# repository's copy starts the released gate as its child, so it is not always the parent). Its pid tells the heavy tests
+# scheduler when this push has been sent ("One push of a repository at a time"); its arguments say whether it is forced.
+push_pid="" push_args="" push_looked=""
+find_push() {   # sets push_pid and push_args; 1 when no git push is found above this gate
+  [ -n "$push_looked" ] && { [ -n "$push_pid" ]; return; }
+  push_looked=1
+  # Only up the hook chain: git push -> pre-push (or the stub that runs it) -> this repository's copy -> this gate. Any
+  # other process on the way (a test that starts the gate itself, under some other git push) means no push of ours: in
+  # the push of d19cc45 (2026-11-30) the gate tests did that, the outer git push lived for the whole run, and every
+  # later test push of the same remote waited for it.
+  local p=$PPID args n=0
+  while [ -n "$p" ] && (( p > 1 && n < 6 )); do
+    n=$((n + 1))
+    args=$(ps -o args= -p "$p" 2>/dev/null) || return 1
+    if printf '%s\n' "$args" | awk '{ k = split($1, a, "/"); if (a[k] != "git") exit 1
+                                       for (i = 2; i <= NF; i++) if ($i == "push") exit 0; exit 1 }'; then
+      push_pid=$p push_args=$args; return 0
+    fi
+    printf '%s\n' "$args" | awk '{ k = split($1, a, "/"); m = split($2, b, "/")
+      if (a[k] == "push-gate" || a[k] == "pre-push") exit 0
+      if ((a[k] == "bash" || a[k] == "sh" || a[k] == "zsh" || a[k] == "dash") && (b[m] == "push-gate" || b[m] == "pre-push")) exit 0
+      exit 1 }' || return 1
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+  done
+  return 1
+}
+forced_push() {   # 0 when the git push above names a force: -f (alone or among short flags), --force*, --mirror, +refspec
+  find_push || return 1
+  printf '%s\n' "$push_args" | awk '{ s = 0
+    for (i = 1; i <= NF; i++) { if (!s) { if ($i == "push") s = 1; continue }
+      if ($i ~ /^--force/ || $i == "--mirror" || $i ~ /^-[^-]*f/ || $i ~ /^\+/) exit 0 }
+    exit 1 }'
+}
+# Fetch first (v23). git reads origin's commit of each branch when the push starts. When this clone lacks it, git runs
+# this hook and only then refuses the push ("! [rejected] … (fetch first)"), so a test run would be thrown away; a forced
+# push is sent anyway and is tested as before. Found by PG56: such a push ran its whole suite and was then rejected.
+if [ "$mode" = hook ] && [ ${#fetch_first[@]} -gt 0 ] && ! forced_push; then
+  for f in "${fetch_first[@]}"; do
+    {
+      echo "push-gate: REFUSED before any test: ${push_remote:-origin}'s ${f%% *} is at ${f##* }, a commit this clone does not have, so"
+      echo "  git would refuse this push after the gate (\"fetch first\"). Nothing was tested or pushed. Rebase on it and push"
+      echo "  again: git pull --rebase --autostash ${push_remote:-origin} ${f%% *}"
+    } >&2
+  done
+  exit 1
+fi
+gitleaks=${PUSH_GATE_GITLEAKS:-gitleaks}
+# A ref moved while the gate ran (v12, Notion task «push-gate: a commit made while the gate runs never reaches the remote
+# untested»; claude-config, 2026-11-12 21:04 UTC: the gate tested 4dd3260 for 3 minutes, git printed 4875b99..4dd3260,
+# GitHub got 3c6288b, committed in that worktree meanwhile). Over HTTPS git hands its helper the refspec by name
+# (`push HEAD:refs/heads/prod`, transport-helper.c push_refs_with_push) and the helper's send-pack resolves HEAD again
+# after this hook; ssh and local paths send the commit git named here. So every pushed ref still has to name the commit
+# git handed in when the gate ends, or the push is refused. What is left: the milliseconds between this check and the
+# helper's start. Test PG41.
+moved() {   # 0 when every branch pushed still names the commit git handed in; else the refusal, 1
+  local lref lsha rref _r now bad=0
+  [ "$mode" = hook ] || return 0
+  while read -r lref lsha rref _r; do
+    [ -n "$lsha" ] && [ "$lsha" != "$ZERO" ] || continue
+    case "$rref" in refs/heads/*) ;; *) continue ;; esac
+    now=$(git rev-parse -q --verify "$lref" 2>/dev/null) || continue   # gone: git's own send fails on it
+    [ "$now" = "$lsha" ] && continue
+    {
+      echo "push-gate: REFUSED: $lref moved from ${lsha:0:7} to ${now:0:7} while the gate ran (a commit made in this checkout"
+      echo "  meanwhile). Over HTTPS git sends what $lref names now, ${now:0:7}, which no test has seen. Push again to test it,"
+      echo "  or push the commit the gate checked by its hash: git push origin $lsha:$rref"
+    } >&2
+    bad=1
+  done < <(printf '%s\n' "$input")
+  return $bad
+}
+# Origin's branch moved while the push waited (v19, Notion task «push-gate: a push whose branch moved while it waited is
+# refused before its tests», 2026-11-13). git reads origin's commit of each branch when the push starts and hands it
+# to this hook; the remote then updates the branch only from that commit ("cannot lock ref 'refs/heads/prod': is at X
+# but expected Y"), also when X is already inside the pushed commit. A push that waited an hour in the push queue
+# while another push of its repository landed was refused only after its whole test run (2026-11-14: 10
+# notion-task-graph pushes on one prod commit; 2026-11-16: one claude-config push lost 9 races in a row). So the gate
+# asks origin again (git ls-remote, 20 s at most) every origin_every seconds of its wait, when its turn comes and after
+# its tests, and refuses at once when a branch no longer names the commit git read. Origin that does not answer never
+# refuses a push: git's own send then decides. Test PG52.
+origin_every=${PUSH_GATE_ORIGIN_SECONDS:-60}
+case "$origin_every" in ''|*[!0-9]*|0) origin_every=60 ;; esac
+origin_moved() {   # origin_moved WHILE: 0 when origin's branches still name the commits git read; else the refusal, 1
+  local lref lsha rref rsha out rc now line bad=0 url=${push_url:-$push_remote} refs=() from
+  [ "$mode" = hook ] && [ -n "$url" ] || return 0
+  while read -r lref lsha rref rsha; do
+    [ -n "$lsha" ] && [ "$lsha" != "$ZERO" ] || continue
+    case "$rref" in refs/heads/*) refs+=("$rref") ;; esac
+  done < <(printf '%s\n' "$input")
+  [ ${#refs[@]} -gt 0 ] || return 0
+  # perl's alarm, not timeout(1): macOS has none; a dead network or a credential prompt must never hold the queue
+  out=$(GIT_TERMINAL_PROMPT=0 perl -e 'alarm shift; exec @ARGV or exit 127' 20 git ls-remote "$url" "${refs[@]}" 2>&1 </dev/null)
+  rc=$?
+  if (( rc != 0 )); then
+    case $rc in 142) line="no answer in 20 s" ;; *) line=$(printf '%s\n' "$out" | tail -n 1); line="exit $rc: ${line:0:160}" ;; esac
+    echo "push-gate: could not ask $push_remote for its branches ($line); git's own send decides" >&2
+    return 0
+  fi
+  while read -r lref lsha rref rsha; do
+    [ -n "$lsha" ] && [ "$lsha" != "$ZERO" ] || continue
+    case "$rref" in refs/heads/*) ;; *) continue ;; esac
+    now=$(printf '%s\n' "$out" | awk -F '\t' -v r="$rref" '$2 == r { print $1; exit }')
+    [ -n "$now" ] || now=$ZERO
+    rsha=${rsha:-$ZERO}
+    [ "$now" = "$rsha" ] && continue
+    from=${rsha:0:7}; [ "$rsha" = "$ZERO" ] && from="nothing (a new branch)"
+    {
+      if [ "$now" = "$ZERO" ]; then
+        echo "push-gate: REFUSED: $push_remote's ${rref#refs/heads/} was deleted $1 (git had read $from)."
+      else
+        echo "push-gate: REFUSED: $push_remote's ${rref#refs/heads/} moved from $from to ${now:0:7} $1."
+      fi
+      echo "  The remote updates a branch only from the commit git read when the push started, so it would refuse this"
+      echo "  push (\"cannot lock ref\")$( [ "$1" = "while its tests ran" ] || printf ' after its tests'). Nothing was pushed."
+      if [ "$now" != "$ZERO" ] && git merge-base --is-ancestor "$now" "$lsha" 2>/dev/null; then
+        echo "  ${lsha:0:7} already holds ${now:0:7}: push again, no rebase needed."
+      else
+        echo "  Rebase on it and push again: git pull --rebase --autostash $push_remote ${rref#refs/heads/}"
+      fi
+    } >&2
+    bad=1
+  done < <(printf '%s\n' "$input")
+  return $bad
+}
+scan() {   # scan LOG-OPTS WHAT WHICH: gitleaks over those commits; 1 = refused
+  local out
+  command -v "$gitleaks" >/dev/null 2>&1 \
+    || { echo "push-gate: REFUSED: $2: $gitleaks not found, so its commits cannot be scanned for secrets. brew install gitleaks." >&2; return 1; }
+  if ! out=$("$gitleaks" git --redact --no-banner --log-opts="$1" "$top" 2>&1); then
+    printf '%s\n' "$out" | tail -20 >&2
+    echo "push-gate: REFUSED: gitleaks found a secret in the commits of $2 $3. Remove it from the commits, then push again." >&2
+    return 1
+  fi
+}
+mfile=""
+for b in ${backups[@]+"${backups[@]}"}; do
+  scan "$b --not --remotes" "backup ${b:0:7}" "not yet on any remote" || exit 1
+  echo "push-gate: backup ${b:0:7}: no suite (a copy, never merged); gitleaks found no secret" >&2
+  # a broken list never holds a backup back: it only warns
+  if [ -z "$alone" ] && git cat-file -e "$b:$LIST" 2>/dev/null && command -v "$py" >/dev/null 2>&1; then
+    if mfile=$(mktemp "${TMPDIR:-/tmp}/push-gate-plan.XXXXXX"); then
+      helper plan "$top" "$b" "" "" "" "$who" "$suite" backup "$mfile" "" "" 0 >&2
+      rm -f "$mfile"; mfile=""
+    fi
+  fi
+done
+[ ${#shas[@]} -gt 0 ] || { moved || exit 1; exit 0; }
+
+# --- one run -------------------------------------------------------------------------------------------------------
+wt="" child="" tmp="" run_tmp="" log="" cur_step="" cur_sha=""
+taken=() portres=()
+ports="${TMPDIR:-/tmp}/push-gate-ports"
+borrowed=()
+ticket=""                                            # this gate's place in the queue of test runs (take_turn)
+give_turn() { [ -n "$ticket" ] && rm -f "$ticket" "$turns/.granted/${ticket##*/}"; ticket=""; unset PUSH_GATE_TURN_HELD; return 0; }
+cleanup() {
+  [ -n "$child" ] && kill -0 "$child" 2>/dev/null && { kill -TERM -- "-$child" 2>/dev/null || kill -TERM "$child"; } \
+    2>/dev/null
+  [ -n "$child" ] && wait "$child" 2>/dev/null
+  child=""
+  if [ -n "$wt" ]; then git -C "$top" worktree remove --force "$wt" >/dev/null 2>&1; fi
+  [ -n "$run_tmp" ] && rm -rf "$run_tmp"
+  [ -n "$tmp" ] && rm -rf "$tmp"
+  [ -n "$mfile" ] && rm -f "$mfile" "$mfile.txt"
+  local r; for r in ${portres[@]+"${portres[@]}"}; do rm -rf "$r"; done
+  git -C "$top" worktree prune >/dev/null 2>&1
+  wt="" tmp="" run_tmp="" taken=() portres=()
+  give_turn
+}
+on_signal() {
+  (( tty && drawn > 0 )) && { live_show ""; drawn=0; }
+  cleanup
+  {
+    echo "STOPPED in $cur_step (${cur_sha:0:7} of $repo)."
+    echo "  Nothing was pushed. The test run was stopped and its temporary worktree removed; no pass was recorded,"
+    echo "  so the next push of ${cur_sha:0:7} runs the suite again. Its output so far: $log"
+  } >&2
+  title stopped
+  exit 130
+}
+trap on_signal INT TERM HUP
+
+os_port() {   # a port the kernel has free right now (bind to port 0); without python3, a random one nobody answers on
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
+  else
+    local p=$((49152 + RANDOM % 16000))
+    (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && return 1
+    echo "$p"
+  fi
+}
+
+take_port() {   # appends to taken (and portres) a free port no other running gate holds
+  local i p owner
+  mkdir -p "$ports" || return 1
+  for ((i = 0; i < 50; i++)); do
+    p=$(os_port) || continue
+    [ -n "$p" ] || continue
+    if mkdir "$ports/$p" 2>/dev/null; then
+      echo $$ > "$ports/$p/pid"; taken+=("$p") portres+=("$ports/$p"); return 0
+    fi
+    owner=$(cat "$ports/$p/pid" 2>/dev/null)          # the gate that reserved it died (kill -9): take it over
+    if [ -n "$owner" ] && ! kill -0 "$owner" 2>/dev/null && rm -rf "${ports:?}/$p" && mkdir "$ports/$p" 2>/dev/null; then
+      echo $$ > "$ports/$p/pid"; taken+=("$p") portres+=("$ports/$p"); return 0
+    fi
+  done
+  return 1
+}
+
+link_deps() {   # borrow the pushing checkout's dependency folders; npm ci where the lock file differs
+  local pj d n=0 out=""
+  borrowed=()
+  while IFS= read -r pj; do
+    d=$(dirname "$pj"); [ "$d" = . ] && d=""
+    local src="$top/${d:+$d/}node_modules" dst="$wt/${d:+$d/}node_modules"
+    [ -e "$dst" ] && continue
+    [ -d "$wt/${d:-.}" ] || continue
+    if [ -d "$src" ] && cmp -s "$top/${d:+$d/}package-lock.json" "$wt/${d:+$d/}package-lock.json" 2>/dev/null; then
+      ln -s "$src" "$dst" && n=$((n + 1)) && out="$out ${d:+$d/}node_modules" && borrowed+=("${d:+$d/}node_modules")
+    elif [ -f "$wt/${d:+$d/}package-lock.json" ] && grep -q '"dependencies"\|"devDependencies"' "$wt/$pj"; then
+      echo "  ${d:+$d/}package-lock.json differs from $top: npm ci in the worktree" >&2
+      (cd "$wt/${d:-.}" && npm ci --no-audit --no-fund --loglevel=error </dev/null >&2) || return 1
+      n=$((n + 1)) && out="$out ${d:+$d/}node_modules(npm ci)"
+    fi
+  done < <(git -C "$wt" ls-files -- 'package.json' '*/package.json')
+  local dd from
+  # A push from an agent's worktree (<repo>/.claude/worktrees/<topic>) has no untracked .venv or .terraform of its own:
+  # the main checkout's are borrowed for each one it lacks (v21). The main checkout's own worktrees are never searched.
+  local main; main=$(git -C "$top" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+  if [ "$(basename "$main")" = .git ]; then main=$(dirname "$main"); else main=""; fi
+  [ "$main" = "$top" ] && main=""
+  for from in "$top" ${main:+"$main"}; do
+    for dd in $DEP_DIRS; do
+      while IFS= read -r src; do
+        local rel=${src#"$from"/}
+        [ -d "$wt/$(dirname "$rel")" ] && [ ! -e "$wt/$rel" ] && ln -s "$src" "$wt/$rel" && n=$((n + 1)) && borrowed+=("$rel") \
+          && if [ "$from" = "$top" ]; then out="$out $rel"; else out="$out $rel(main checkout $main)"; fi
+      done < <(find "$from" -maxdepth 4 \( -name node_modules -o -path "$from/.claude/worktrees" \) -prune \
+                 -o -type d -name "$dd" -print -prune 2>/dev/null)
+    done
+  done
+  # A borrowed folder is a symlink, which an ignore line such as node_modules/ (folders only) does not match: git would
+  # list it as untracked inside the suite (olha-biz tests/vercel.test.mjs read it as a file, 2026-10-26). The suite's git
+  # gets an excludes file naming each one, after the user's own (core.excludesFile).
+  local own; own=$(git config --path core.excludesFile 2>/dev/null || echo "${XDG_CONFIG_HOME:-$HOME/.config}/git/ignore")
+  { [ -f "$own" ] && cat "$own" && echo; for b in ${borrowed[@]+"${borrowed[@]}"}; do echo "/$b"; done; } > "$tmp/exclude"
+  if (( n )); then echo "  borrowed from $top:$out" >&2; else echo "  nothing to borrow: no dependency folder here" >&2; fi
+}
+
+mac_load() {   # the 1-minute load and the cores: a refusal on a busy Mac says so
+  local l c
+  l=$(uptime 2>/dev/null | sed -n 's/.*load average[s]*: *\([0-9]*[.,][0-9]*\).*/\1/p' | tr ',' '.')
+  c=$(getconf _NPROCESSORS_ONLN 2>/dev/null)
+  echo "${l:-?} on ${c:-?} cores"
+}
+
+plural() { if [ "$1" = 1 ]; then echo "1 $2"; else echo "$1 $2s"; fi; }
+
+kind=full cmds=() tools=() head_line="" report="" plan="" toolrc="" toolout=() toolunknown=()
+decide() {   # decide INDEX: sets kind (full | rules), cmds, tools, plan, the tool check's result and the lines that say
+             # so; 1 = refused (said why)
+  local sha=${shas[$1]} rc k v
+  kind=full cmds=() tools=() head_line="" report="" plan=$full_plan toolrc="" toolout=() toolunknown=()
+  if [ -n "$alone" ]; then
+    head_line="push-gate: copy v$GATE_VERSION decides alone ($alone); a copy alone reads no list"
+    report="RUNS the full suite (\`$suite\`). Why: this repo's copy decides alone."
+    return 0
+  fi
+  if ! git cat-file -e "$sha:$LIST" 2>/dev/null; then
+    head_line="$who · no list in ${sha:0:7}"
+    report="RUNS the full suite (\`$suite\`). Why: this repo has no $LIST"
+    return 0
+  fi
+  if ! command -v "$py" >/dev/null 2>&1; then
+    head_line="$who · list: $LIST of ${sha:0:7}, not read: $py not found"
+    report="RUNS the full suite (\`$suite\`). Why: the list could not be read."
+    return 0
+  fi
+  mfile=$(mktemp "${TMPDIR:-/tmp}/push-gate-plan.XXXXXX") || return 1
+  # one python3 reads the list, decides and, unless this plan already passed on these files, checks its tools
+  helper plan "$top" "$sha" "${bases[$1]}" "${whys[$1]}" "${bnames[$1]}" "$who" "$suite" "$mode" "$mfile" \
+    "$state" "$full_plan" "${PUSH_GATE_TOOL_TIMEOUT:-10}" > "$mfile.txt" 2>&1
+  rc=$?
+  if (( rc == 1 )); then cat "$mfile.txt" >&2; rm -f "$mfile" "$mfile.txt"; mfile=""; return 1; fi
+  if (( rc != 0 )); then
+    head_line="$who · list: $LIST of ${sha:0:7}, not read: the list reader broke (exit $rc: $(tail -n 1 "$mfile.txt"))"
+    report="RUNS the full suite (\`$suite\`). Why: the list could not be read."
+    rm -f "$mfile" "$mfile.txt"; mfile=""
+    return 0
+  fi
+  while IFS=$'\t' read -r k v; do
+    case "$k" in
+      kind) kind=$v ;;
+      base) ;;                                  # the plan's base commit: a push does not need it
+      cmd) cmds+=("$v") ;;
+      tool) tools+=("$v") ;;
+      plan) plan=$v ;;
+      toolrc) toolrc=$v ;;
+      toolout) toolout+=("$v") ;;
+      toolunknown) toolunknown+=("$v") ;;
+    esac
+  done < "$mfile"
+  head_line=$(head -n 1 "$mfile.txt")
+  report=$(tail -n +2 "$mfile.txt")
+  rm -f "$mfile" "$mfile.txt"; mfile=""
+}
+
+passed_line() {   # passed_line TREE: when this plan, or the full suite, passed on these files; fails when neither did
+  [ -f "$state/plans-passed/$1" ] || return 1
+  PLAN="$plan" FULL="$full_plan" awk -F'\t' '
+    $1 == ENVIRON["PLAN"] || $1 == ENVIRON["FULL"] {
+      print ($1 == ENVIRON["PLAN"] ? "" : "inside the full suite, ") "on " $4 " at " $2 " in " $3; found = 1; exit
+    }
+    END { exit !found }' "$state/plans-passed/$1"
+}
+
+# A few test runs at a time on this Mac, `slots` of ~/.config/push-gate/config.yaml, default 1 (agent decision,
+# 2026-11-13; Max that day: «A task done but not pushed to prod for whatever reason - must always win in the queue»).
+# Until the queue existed every push tested at once: on 2026-11-13 at 15:10 nine pushes of four repositories ran their
+# suites together, the load stood at 850 on 10 cores, a suite that passes alone in 23 minutes was at test 7 of 44
+# after 53, and every run ended in a timeout and a refusal.
+# One heavy tests scheduler (v20). Until v19 every gate read `slots` once and counted the live tickets ahead of it itself, so
+# when Max raised slots to 2 on 2026-11-20 at 22:00 the pushes already waiting kept 1 («i doubled slots `slots: 2` but
+# still only one slot is in use»; «there must be a scheduler, not `pushes` managing themselves»). Now a gate that has
+# tests to run takes a ticket in the folder $turns (PUSH_GATE_TURNS), named by the time it asked, and waits until the
+# file $turns/.granted/<its ticket> exists. The heavy tests scheduler writes it: one process per Mac (test-turn --scheduler,
+# README "test-turn"), started by the first gate or test-turn run that finds none alive, which re-reads the config
+# every half second, frees the slot of a run that ended or died (a zombie too) and grants the next ticket in order; it
+# exits once the queue is empty, and a broken config keeps its last good slots. A wait never times out.
+# While it waits a gate says its place in that push queue, out of how many, which push tests now and how many slots
+# are in use (Max, 2026-11-15, on «7 pushes ahead of Lead Ledger»: «what do you mean ahead? Where are those 7?»), all
+# read from the scheduler's $turns/.scheduler.state. Its ticket also names its checkout (top), when it got its turn
+# (turn, ns) and what it does now (step), which the shared Tests page of magzim21/lochost shows (local-apps-tests.py
+# read_queue); a rewrite goes through a hidden temp file in the same folder, which no glob reads, and a rename. A gate
+# started by another gate's tests (PUSH_GATE_TURN_HELD, set for the tests of the gate that has the turn) never waits:
+# its turn is that gate's.
+ticket_head="" turn_ns="" ticket_fields=""           # the ticket's first line, when this gate got its turn, its fields
+ticket_push=""                                       # its lines "key <remote>" and "push <pid>" (v23), or nothing
+# One push of a repository at a time (v23). git sends the pushed commit only after this hook ends, and until v22 the
+# gate gave its slot back at its end: on 2026-11-29 the scheduler granted claude-config ae5f18e at 22:35:19, the push
+# ahead (c11a3c7) reached GitHub at 22:35:20, so ae5f18e's look at origin at its turn saw the old prod; it ran 3.5 min of
+# tests and was refused. Now a ticket names its remote (key: the push URL, `user@` and `.git` dropped, a local path
+# resolved) and the git push above the gate (push: its pid); the heavy tests scheduler grants no ticket of a remote while
+# an earlier ticket of it tests or its git push still runs (test-turn "One push of a repository at a time"), so the next
+# push's look at origin at its turn sees the commit just sent and refuses at once, before any test. A push of another
+# remote is never held. Test PG56.
+push_key() {   # the remote this push goes to, one word
+  local u=${push_url:-$push_remote} d
+  case "$u" in
+    *://*) u=${u#*://}; u=${u#*@} ;;                 # https://user@github.com/o/r.git -> github.com/o/r.git
+    *:*) case "${u%%:*}" in */*) ;; *) u=${u#*@}; u="${u%%:*}/${u#*:}" ;; esac ;;   # git@github.com:o/r -> github.com/o/r
+  esac
+  case "$u" in */*|.*) [ -d "$u" ] && d=$(cd "$u" 2>/dev/null && pwd -P) && u=$d ;; esac
+  u=${u%/}; u=${u%.git}
+  printf '%s' "$u" | tr 'A-Z ' 'a-z_'
+}
+ticket_say() {   # ticket_say: rewrites this gate's ticket with its checkout, its turn and cur_step; never fails a push
+  [ -n "$ticket" ] && [ -e "$ticket" ] || return 0
+  local tmpf="$turns/.${ticket##*/}.tmp"             # a dot file: no gate's "$turns"/* reads it
+  { printf '%s\n' "$ticket_head" "top $top" "$ticket_fields"   # repo and commit stay: the queue page reads them (v32)
+    [ -n "$ticket_push" ] && printf '%s\n' "$ticket_push"
+    [ -n "$turn_ns" ] && printf 'turn %s\n' "$turn_ns"
+    [ -n "$cur_step" ] && printf 'step %s\n' "$cur_step"
+  } > "$tmpf" 2>/dev/null && mv -f "$tmpf" "$ticket" 2>/dev/null || rm -f "$tmpf" 2>/dev/null
+  return 0
+}
+alive() {   # alive PID: that process still runs. A zombie (one its parent never reaped) counts as gone: kill -0
+            # succeeds on it, and a queue that waited for one would never move again.
+  kill -0 "$1" 2>/dev/null || return 1
+  case "$(ps -o state= -p "$1" 2>/dev/null)" in Z*) return 1 ;; esac
+  return 0
+}
+sched_tt() {   # the test-turn whose --scheduler this gate starts: beside this gate, else PUSH_GATE_TEST_TURN or ~/scripts
+  local tt
+  tt=$(dirname "$self")/test-turn
+  [ -x "$tt" ] || tt=${PUSH_GATE_TEST_TURN:-$HOME/scripts/test-turn}
+  [ -x "$tt" ] && printf '%s' "$tt"
+}
+sched_up() {   # sched_up TEST-TURN: a heavy tests scheduler runs, or one is started now, detached (a second one exits on its lock)
+  local p=""
+  read -r p 2>/dev/null < "$turns/.scheduler.pid" || p=""
+  case "$p" in ''|*[!0-9]*) ;; *) alive "$p" && return 0 ;; esac
+  ( "$1" --scheduler </dev/null >>"$turns/.scheduler.log" 2>&1 & ) 2>/dev/null
+  return 0
+}
+q_slots="" q_err="" q_place=0 q_of=0 q_testing=0 q_first=""
+sched_read() {   # sched_read NAME: what the heavy tests scheduler said last about ticket NAME (its place 0 = not read yet)
+  local k a b c
+  q_slots="" q_err="" q_place=0 q_of=0 q_testing=0 q_first="" q_mine="" q_held=""
+  [ -f "$turns/.scheduler.state" ] || return 0
+  while read -r k a b c; do
+    case "$k" in
+      slots) q_slots=$a ;;
+      error) q_err="$a${b:+ $b}${c:+ $c}" ;;
+      testing) q_of=$((q_of + 1)); q_testing=$((q_testing + 1)); [ -z "$q_first" ] && q_first=$c
+               [ "$a" = "$1" ] && { q_place=$q_of; q_mine=testing; } ;;
+      waiting) q_of=$((q_of + 1)); [ "$a" = "$1" ] && q_place=$q_of ;;
+      held) [ "$a" = "$1" ] && q_held=$c ;;           # held NAME <the ticket it waits for> <what that push is>
+    esac
+  done < "$turns/.scheduler.state" 2>/dev/null
+  return 0
+}
+take_turn() {   # take_turn SHA [noslot]: returns when the heavy tests scheduler grants this gate a test slot (v20: it never counts the
+                # queue itself; Max, 2026-11-20: «there must be a scheduler, not `pushes` managing themselves»)
+  [ -n "${PUSH_GATE_TURN_HELD:-}" ] && return 0
+  mkdir -p "$turns" 2>/dev/null || return 0          # no folder, no queue: the push is never held by its own state
+  local tt stamp name t0=$SECONDS said=-30 said_place=-1 said_held="" line waited=0 asked=$SECONDS msg err_said="" g=""
+  tt=$(sched_tt)
+  if [ -z "$tt" ]; then
+    echo "push-gate: no test-turn beside this gate nor at $(short "${PUSH_GATE_TEST_TURN:-$HOME/scripts/test-turn}"), so no heavy tests scheduler: this push tests at once, without a turn" >&2
+    return 0
+  fi
+  stamp=$("$py" -c 'import time; print("%020d" % time.time_ns())' 2>/dev/null) || stamp=$(printf '%010d0000000000' "$(date +%s)")
+  name="$stamp-$$" ticket="$turns/$stamp-$$" ticket_head="$$ $repo ${1:0:7}" turn_ns="" ticket_push=""
+  ticket_fields="repo $repo"$'\n'"commit ${1:0:7}"
+  if [ "$mode" = hook ] && find_push; then ticket_push="key $(push_key)"$'\n'"push $push_pid"; fi
+  [ "${2:-}" = noslot ] && ticket_push="$ticket_push"$'\n'"slot no"
+  # repo and commit as fields of their own: the queue page reads them, never the label (v7, test-turn's write_json)
+  { printf '%s\n' "$ticket_head" "top $top" "$ticket_fields"; [ -n "$ticket_push" ] && printf '%s\n' "$ticket_push"; } \
+    > "$ticket" 2>/dev/null || { ticket=""; return 0; }   # one write
+  while :; do
+    [ -e "$turns/.granted/$name" ] && break
+    sched_up "$tt"
+    sched_read "$name"
+    [ "$q_mine" = testing ] && break                   # granted between the two looks: never a stale WAITING line
+    if [ -n "$q_err" ] && [ "$q_err" != "$err_said" ]; then
+      (( tty && drawn > 0 )) && { live_show ""; drawn=0; }
+      echo "push-gate: the config of the test queue is broken, so the heavy tests scheduler keeps $(plural "${q_slots:-1}" "test slot"): $q_err" >&2
+      err_said=$q_err
+    fi
+    if (( SECONDS - t0 >= 1 )); then
+      waited=1
+      # place = its row in the scheduler's queue, out of every live run (testing and waiting)
+      if (( q_place > 0 )); then
+        line="WAITING · place $q_place of $q_of in the Mac's push queue (testing now: ${q_first:-nobody}) · $q_testing of $(plural "${q_slots:-1}" "test slot") in use · $(hms $((SECONDS - t0))) waited"
+      else
+        line="WAITING · the heavy tests scheduler has not read this push's ticket yet · $(hms $((SECONDS - t0))) waited"
+      fi
+      [ -n "$q_held" ] && line="$line · held: the push of this repository ahead of it ($q_held) is still reaching its remote"
+      if (( tty )); then live_show "$line"
+      # a pipe: every 30 s, and at once when its place or its hold changes (the first one the scheduler gives included)
+      elif (( SECONDS - said >= 30 || q_place != said_place )) || [ "$q_held" != "$said_held" ]; then
+        echo "push-gate: $line" >&2; said=$SECONDS said_place=$q_place said_held=$q_held
+      fi
+    fi
+    # every origin_every seconds: has another push of this branch landed? Then this one gives its place up at once
+    if (( SECONDS - asked >= origin_every )); then
+      asked=$SECONDS
+      if ! msg=$(origin_moved "while this push waited for its turn" 2>&1); then
+        live_end "WAITED $(hms $((SECONDS - t0))) for its turn, then gave its place up: origin's branch moved"
+        printf '%s\n' "$msg" >&2
+        give_turn; return 1
+      fi
+    fi
+    sleep 0.5   # the scheduler checks every 0.5 s; the redraw gap stays under 2 s
+  done
+  sched_read "$name"                                 # a broken config is said even when the turn came at once
+  [ -n "$q_err" ] && [ "$q_err" != "$err_said" ] && \
+    echo "push-gate: the config of the test queue is broken, so the heavy tests scheduler keeps $(plural "${q_slots:-1}" "test slot"): $q_err" >&2
+  read -r g q_slots 2>/dev/null < "$turns/.granted/$name" || g=""
+  case "${q_slots:-}" in ''|*[!0-9]*) q_slots=1 ;; esac
+  slots=$q_slots slots_src="the heavy tests scheduler"
+  # WAITED only after a real wait: at load 100 the stamp's python alone can take 2 s with nobody ahead (2026-11-16)
+  if (( waited )); then
+    if (( slots == 1 )); then live_end "WAITED $(hms $((SECONDS - t0))) for its turn: the heavy tests scheduler gives one push at a time on this Mac"
+    else live_end "WAITED $(hms $((SECONDS - t0))) for its turn: the heavy tests scheduler gives $slots test slots on this Mac"; fi
+  fi
+  # its turn: origin once more, before a single test, so a moved branch costs seconds, not the test run
+  if (( waited )); then msg="while this push waited for its turn"; else msg="since the push started"; fi
+  origin_moved "$msg" || { give_turn; return 1; }
+  case "$g" in ''|*[!0-9]*) turn_ns=$(( 10#$stamp + (SECONDS - t0) * 1000000000 )) ;; *) turn_ns=$g ;; esac
+  export PUSH_GATE_TURN_HELD=1
+}
+tree_cpu() {   # tree_cpu PID: "<CPU of PID's process group and every process under it, in 1/100 s> <their pids>";
+               # under it = by parent, so a browser that left the group (its own session) still counts. Prints nothing
+               # when ps gives nothing. ps time is [[dd-]hh:]mm:ss[.ss] (macOS has hundredths, Linux whole seconds).
+  ps -A -o pid= -o ppid= -o pgid= -o time= 2>/dev/null | awk -v root="$1" '
+    function secs(t,   d, a, b, n, j, v) {
+      d = 0
+      if (index(t, "-")) { split(t, a, "-"); d = a[1]; t = a[2] }
+      n = split(t, b, ":"); v = 0
+      for (j = 1; j <= n; j++) v = v * 60 + b[j]
+      return v + d * 86400
+    }
+    { pid[NR] = $1; pp[NR] = $2; pg[NR] = $3; tm[NR] = $4 }
+    END {
+      if (NR == 0) exit
+      mine[root] = 1; grew = 1
+      while (grew) {
+        grew = 0
+        for (i = 1; i <= NR; i++)
+          if (!(pid[i] in mine) && ((pp[i] in mine) || pg[i] == root)) { mine[pid[i]] = 1; grew = 1 }
+      }
+      total = 0; list = ""
+      for (i = 1; i <= NR; i++) if (pid[i] in mine) { total += secs(tm[i]); list = list " " pid[i] }
+      printf "%d%s\n", total * 100 + 0.5, list
+    }'
+}
+stop_hung() {   # stop_hung PID PIDS...: TERM to its process group and every process under it, KILL after 5 s
+  local g=$1 p t
+  shift
+  kill -TERM -- "-$g" 2>/dev/null
+  for p in "$@"; do kill -TERM "$p" 2>/dev/null; done
+  for ((t = 0; t < 50; t++)); do
+    kill -0 "$g" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -KILL -- "-$g" 2>/dev/null
+  for p in "$@"; do kill -KILL "$p" 2>/dev/null; done
+  return 0
+}
+
+# A push with no test to run (v24). Until v23 a push whose files passed before, or whose rule plan picked no test,
+# returned before its turn: it took no ticket, so it moved prod while another push of the same repository tested, and
+# that push was refused after its whole run. Now it takes a turn too, one that needs no test slot (ticket line `slot no`):
+# the heavy tests scheduler grants it at once unless an earlier push of its repository tests, waits or is still being
+# sent; then it waits for that push, and its look at origin at its turn refuses it before it moves prod. The grant
+# writes its hold, so the next push of the repository waits until this one reached the remote; the gate then gives the
+# ticket back at once, so it never holds the queue. A push of another repository never waits for it. Test PG57.
+turn_no_test() {   # turn_no_test SHA -> 0 granted (or no queue), 1 refused
+  [ "$mode" = hook ] && find_push || return 0
+  cur_step="the wait for its turn (no test to run)"
+  take_turn "$1" noslot || return 1
+  give_turn
+  return 0
+}
+run_plan() {   # run_plan INDEX -> 0 passed or nothing to run, 1 refused
+  local sha=${shas[$1]} tree start elapsed last pct rem frame sub was c="" n i rc=0 secs what label run
+  local hung=0 quiet0 cpu0 size0 size probe probe_every cpu pids thr named
+  cur_sha=$sha cur_step="the checks before the tests"
+  decide "$1" || return 1
+  tree=$(git rev-parse "$sha^{tree}")
+  n=1; [ "$kind" = rules ] && n=${#cmds[@]}
+  if [ "$kind" = full ]; then what="\`$suite\`"; label="\`$suite\`"; else what="this plan ($(plural "$n" command))"; label=$(plural "$n" command); fi
+  echo "$head_line" >&2
+  # gitleaks on every push, before a recorded pass may skip the tests: a pass is kept by tree, and another history can
+  # reach the same tree through a commit that holds a secret (review of 2026-11-12)
+  if [ -n "${bases[$1]}" ]; then scan "${bases[$1]}..$sha" "${sha:0:7}" "that origin does not have yet" || return 1
+  else scan "$sha --not --remotes" "${sha:0:7}" "not yet on any remote" || return 1; fi
+  if was=$(passed_line "$tree"); then
+    echo "push-gate: ${sha:0:7} ($repo): its files passed $what before ($was): no run needed; gitleaks found no secret" >&2
+    waste_log reused-pass "$sha" "$(printf '%s\n' "$was" | sed -n 's/.* in \([0-9][0-9]*\)s$/\1/p')" "the same code passed before ($was)"
+    turn_no_test "$sha"; return
+  fi
+  printf '%s\n' "$report" >&2
+  if [ -n "$toolrc" ]; then
+    printf '%s\n' ${toolout[@]+"${toolout[@]}"} >&2
+    (( toolrc == 0 )) || return 1
+  fi
+  if [ "$kind" = rules ] && (( n == 0 )); then
+    echo "push-gate: ${sha:0:7} ($repo): no test to run; gitleaks found no secret" >&2
+    turn_no_test "$sha"; return
+  fi
+  cur_step="the wait for a free test slot"
+  take_turn "$sha" || return 1
+  tested=1
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/push-gate.$repo.XXXXXX") || { give_turn; return 1; }
+  wt="$tmp/$repo"
+  echo $$ > "$tmp/gate.pid"                          # a later push leaves this folder alone while this gate lives
+  # the tests' own TMPDIR: short, so a unix socket path inside it fits macOS's 104 bytes (v22); the link lets cleanup
+  # and sweep_left_behind find it from $tmp
+  run_tmp=$(mktemp -d /tmp/pg.XXXXXX) && ln -s "$run_tmp" "$tmp/TMPDIR" || { cleanup; return 1; }
+  { take_port && take_port; } \
+    || { echo "push-gate: REFUSED: no two free TCP ports found for the tests of ${sha:0:7}" >&2; cleanup; return 1; }
+  log="$state/logs/$sha.log"
+  : > "$log"
+
+  cur_step="step 1 of 3 (checking out)"; ticket_say
+  step 1 3 "CHECKING OUT ${sha:0:7} of $repo into $wt"
+  git -C "$top" worktree add --detach --quiet "$wt" "$sha" >&2 || { cleanup; return 1; }
+
+  cur_step="step 2 of 3 (dependencies)"; ticket_say
+  step 2 3 "LINKING the dependency folders of $top"
+  link_deps || { echo "push-gate: REFUSED: the dependencies of ${sha:0:7} did not install (npm ci above)" >&2; cleanup; return 1; }
+  # the pushing checkout had no node_modules, so which browser its Playwright wants is known only now
+  if [ ${#toolunknown[@]} -gt 0 ]; then helper browser "$wt" "$top" >&2 || { cleanup; return 1; }; fi
+
+  cur_step="step 3 of 3 (testing)"; ticket_say
+  step 3 3 "TESTING $label on ${sha:0:7} in $wt"
+  echo "  PORT=${taken[0]}, E2E_PORT=${taken[1]}, TMPDIR=$run_tmp (this run's own; removed at its end)" >&2
+  # ~remaining comes from the last pass of the same plan: the full suite's in last-seconds, a rule plan's by its text
+  if [ "$kind" = full ]; then secs="$state/last-seconds"
+  else mkdir -p "$state/plan-seconds"; secs="$state/plan-seconds/$(printf '%s' "$plan" | cksum | cut -d' ' -f1)"; fi
+  last=$(cat "$secs" 2>/dev/null || echo "")
+  case "$last" in ''|*[!0-9]*) last="" ;; esac
+  local g=${GIT_CONFIG_COUNT:-0} beat=$SECONDS pbase=${bases[$1]} from=0 retried="" since flakes cstart
+  read_silent
+  probe_every=5; (( silent < 30 )) && probe_every=1
+  thr=$silent; (( thr < 50 )) && thr=50             # 1% of one core over the limit, in 1/100 s; at least 0.5 s
+  start=$SECONDS
+  # what testruns records from here on is this run's: the flaky check below reads only results started at or after it
+  since=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
+  while :; do
+  for ((i = from; i < n; i++)); do
+    run="RUNNING"
+    if [ "$kind" = rules ]; then
+      c=${cmds[i]}
+      (( n > 1 )) && run="RUNNING $((i + 1)) of $n (${c:0:48})"
+      (( tty )) || echo "push-gate: command $((i + 1)) of $n: \`$c\`" >&2
+    fi
+    cstart=$SECONDS
+    coff=$(wc -c < "$log" 2>/dev/null | tr -d ' ' || echo 0) csince=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)
+    set -m                                           # the tests get their own process group: Ctrl+C stops all of it
+    if [ "$kind" = full ]; then
+      (cd "$wt" && export PORT="${taken[0]}" E2E_PORT="${taken[1]}" TMPDIR="$run_tmp" GIT_CONFIG_COUNT=$((g + 1)) "GIT_CONFIG_KEY_$g=core.excludesFile" "GIT_CONFIG_VALUE_$g=$tmp/exclude" \
+           PUSH_GATE_BASE="$pbase" PUSH_GATE_SHA="$sha" \
+         && exec "${cmd[@]}") </dev/null >>"$log" 2>&1 &
+    else
+      (cd "$wt" && export PORT="${taken[0]}" E2E_PORT="${taken[1]}" TMPDIR="$run_tmp" GIT_CONFIG_COUNT=$((g + 1)) "GIT_CONFIG_KEY_$g=core.excludesFile" "GIT_CONFIG_VALUE_$g=$tmp/exclude" \
+           PUSH_GATE_BASE="$pbase" PUSH_GATE_SHA="$sha" \
+         && exec sh -c "$c") </dev/null >>"$log" 2>&1 &
+    fi
+    child=$!
+    set +m
+    quiet0=$SECONDS cpu0="" size0=$(wc -c < "$log" 2>/dev/null || echo 0) probe=$SECONDS
+    while kill -0 "$child" 2>/dev/null; do
+      # A hung test is stopped: nothing printed and under 1% of one core for `silent` seconds
+      if (( SECONDS - probe >= probe_every )); then
+        probe=$SECONDS
+        size=$(wc -c < "$log" 2>/dev/null || echo 0)
+        read -r cpu pids < <(tree_cpu "$child")
+        case "$cpu" in ''|*[!0-9]*) cpu="" ;; esac
+        if (( size != size0 )) || [ -z "$cpu" ]; then         # it printed, or ps saw nothing: not silent
+          size0=$size quiet0=$SECONDS cpu0=$cpu
+        elif [ -z "$cpu0" ] || (( cpu < cpu0 )); then          # first reading, or a process ended: a new baseline
+          cpu0=$cpu
+        elif (( cpu - cpu0 >= thr )); then                     # it works without printing
+          quiet0=$SECONDS cpu0=$cpu
+        elif (( SECONDS - quiet0 >= silent )) && woke_since $(( $(date +%s) - (SECONDS - quiet0) )); then
+          quiet0=$SECONDS cpu0=$cpu                            # the Mac slept meanwhile: a sleep is not a hang (v30)
+        elif (( SECONDS - quiet0 >= silent )); then
+          hung=$((SECONDS - quiet0)); stop_hung "$child" $pids; break
+        fi
+      fi
+      elapsed=$((SECONDS - start))
+      if [ -n "$last" ] && (( last > 0 )); then
+        pct=$((elapsed * 100 / last)); (( pct > 99 )) && pct=99
+        rem=$((last - elapsed))
+        if (( rem > 0 )); then rem="~$(hms $rem) remaining"; else rem="~?h??m??s remaining (longer than the last pass, $(hms "$last"))"; fi
+        frame="TESTING $(bar $pct) $pct% · $(hms $elapsed) elapsed · $rem"
+      else
+        frame="TESTING $repo · $(hms $elapsed) elapsed · ~?h??m??s remaining (no pass measured yet)"
+      fi
+      sub=$(last_line "$log")
+      (( SECONDS - quiet0 >= 60 )) && sub="${sub:+$sub · }silent $(hms $((SECONDS - quiet0))) (stopped as hung at $(hms "$silent"))"
+      if (( tty )); then
+        if [ -n "$sub" ]; then live_show "$frame" "  └ $run: $sub"; else live_show "$frame"; fi
+        sleep 0.3
+      else
+        if (( SECONDS - beat >= 10 )); then echo "push-gate: $frame${sub:+ · last line: ${sub:0:120}}" >&2; beat=$SECONDS; fi
+        sleep 0.3
+      fi
+    done
+    wait "$child"; rc=$?
+    child=""
+    (( hung )) && rc=124
+    if [ "$kind" = full ]; then record_run "${cmd[*]}" "$rc" "$((SECONDS - cstart))" "${coff:-0}" "$csince"
+    else record_run "$c" "$rc" "$((SECONDS - cstart))" "${coff:-0}" "$csince"; fi
+    (( rc == 0 )) || break
+    # its seconds, for the next plan's cheapest-first order (helper command_seconds); never fails a push
+    [ "$kind" = rules ] && printf '%s\t%s\n' "${c//$'\t'/ }" "$((SECONDS - cstart))" >> "$state/command-seconds.tsv" 2>/dev/null
+  done
+  # One retry, only when every test that failed is known to be flaky: it failed and passed on one commit within 14
+  # days (testruns). A real break fails again and is refused; a runner that reports nothing to testruns gets no retry.
+  # Why (v14, 2026-11-13): in 7 days one notion-task-graph test failed 28 times on commits where it also passed, and
+  # ~/.claude/CLAUDE.md already tells an agent to run a test that fails only on a busy Mac again.
+  # a hung test (stopped above) is never retried: a retry would hold the test slot for another silent_minutes
+  if (( rc != 0 && rc != 130 && ! hung )) && [ -z "$retried" ] && flakes=$(helper flaky "$sha" "$since" 2>&1); then
+    retried=1 from=$i
+    live_end "TESTING failed on ${sha:0:7} after $(hms $((SECONDS - start))) (exit $rc); every test that failed is known to be flaky"
+    {
+      echo "push-gate: RETRYING ${c:+\`$c\` }once on ${sha:0:7}: every test that failed is known to be flaky (it failed and passed"
+      echo "  on one commit within ${PUSH_GATE_FLAKY_DAYS:-14} days, testruns):"
+      printf '%s\n' "$flakes" | sed 's/^/    /'
+      echo "  A real break fails again and is refused. The flaky test still needs its fix (testruns retro)."
+    } >&2
+    printf '%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$sha" "$(printf '%s' "$flakes" | tr '\n' ';')" >> "$state/flaky-retries.tsv"
+    echo "---- retry of $sha after a flaky failure ----" >> "$log"
+    continue
+  fi
+  break
+  done
+  elapsed=$((SECONDS - start))
+  tested_secs=$((tested_secs + elapsed))
+  if (( hung )); then
+    # the test it was in: the last line naming one ([3/40] CMD of tests/run_tests.py, or a runner's "▶ name"), else
+    # the last line it printed
+    named=$(LC_ALL=C grep -aE '^\[[0-9]+/[0-9]+\] |^(# Subtest|▶|RUN|Running) ' "$log" 2>/dev/null | tail -n 1 | cut -c1-200)
+    [ -n "$named" ] || named=$(last_line "$log" | cut -c1-200)
+    live_end "TESTING stopped on ${sha:0:7} after $(hms $elapsed): silent for $(hms $hung), hung"
+    {
+      echo "---- the last 40 lines of its output ($log) ----"
+      tail -n 40 "$log"
+      echo "----"
+      if [ "$kind" = full ]; then what="\`$suite\`"; else what="\`$c\` (command $((i + 1)) of $n)"; fi
+      echo "push-gate: REFUSED: $what printed nothing and used almost no CPU for $(hms $hung) on ${sha:0:7}: a hung"
+      echo "  test. The gate stopped it and every process under it, and its test slot goes to the next push in the queue."
+      echo "  The test it was in: ${named:-(it printed nothing)}"
+      echo "  Limit: $(hms "$silent") ($silent_src). Find why that test hangs, fix it in a new commit and push again;"
+      echo "  never git push --no-verify."
+    } >&2
+    cleanup
+    return 1
+  fi
+  if (( rc == 0 )); then
+    if [ "$kind" = full ]; then live_end "TESTING $(bar 100) 100% · $suite passed on ${sha:0:7} · $(hms $elapsed)"
+    else live_end "TESTING $(bar 100) 100% · $label passed on ${sha:0:7} · $(hms $elapsed)"; fi
+    printf '%s\t%s\t%ss\t%s\n' "$plan" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$elapsed" "$sha" >> "$state/plans-passed/$tree"
+    echo "$elapsed" > "$secs"
+  else
+    live_end "TESTING failed on ${sha:0:7} after $(hms $elapsed) (exit $rc)"
+    {
+      echo "---- the last 40 lines of its output ($log) ----"
+      tail -n 40 "$log"
+      echo "----"
+      if [ "$kind" = full ]; then
+        echo "push-gate: REFUSED: \`$suite\` failed (exit $rc) on ${sha:0:7}, the exact commit pushed, in a clean worktree"
+      else
+        echo "push-gate: REFUSED: \`$c\` (command $((i + 1)) of $n) failed (exit $rc) on ${sha:0:7}, the exact commit pushed, in a clean worktree"
+      fi
+      echo "  of $repo. Fix it in a new commit and push again; never git push --no-verify."
+    } >&2
+  fi
+  cleanup
+  return $(( rc == 0 ? 0 : 1 ))
+}
+
+if [ "$mode" = plan ]; then
+  decide 0 || exit 1
+  echo "$head_line"
+  printf '%s\n' "$report"
+  if was=$(passed_line "$(git rev-parse "${shas[0]}^{tree}")"); then
+    echo "A push of ${shas[0]:0:7} now would run nothing: its files passed this plan before ($was)."
+  fi
+  exit 0
+fi
+
+# Wasted test time (v29; Max, 2026-12-07: «I want such occasions to be recorded somewhere to analyze wasted testing
+# efforts»): one tab-separated line per occasion in PUSH_GATE_WASTE_LOG (default ~/.local/state/push-gate/waste.tsv):
+# time (UTC) | repository | commit | kind | seconds | why. Kinds: refused-after-tests (the tests ran and the push was
+# refused anyway: those seconds were lost), reused-pass (a push skipped its tests because the same code passed before:
+# its earlier push did not land, or ran by hand first; the seconds are the earlier run's). A write that fails never
+# stops a push.
+# A sleep is not a hang (v30; 2026-12-08: the Mac slept 01:13-01:23 during two pushes, and both were stopped as
+# "printed nothing and used almost no CPU for 15 min"). macOS keeps the last wake time in kern.waketime; when it is
+# later than the start of a silence, the silence is counted again from now. PUSH_GATE_WAKETIME stands in for it (tests).
+woke_since() {   # woke_since EPOCH: 0 when the Mac woke from sleep after EPOCH
+  local w=${PUSH_GATE_WAKETIME:-}
+  [ -n "$w" ] || w=$(sysctl -n kern.waketime 2>/dev/null | sed -n 's/.*sec = \([0-9][0-9]*\).*/\1/p')
+  [ -n "$w" ] && (( w > $1 ))
+}
+
+# Every test run is recorded (v31; Max, 2026-12-08: «I deem this must be a part of push-gate repo and controlled by
+# push-gate, so it writes results regardless of repo individual configuration»): after each command, testruns (this
+# repository, beside the gate) reads that command's part of the log and stores one result per test line it knows, or the
+# command as one result. A repository whose own reporter already recorded the run is not recorded twice. Never fails a
+# push. PUSH_GATE_TESTRUNS names another testruns (tests); TESTRUNS_DB, its database.
+record_run() {   # record_run LABEL RC SECONDS OFFSET SINCE
+  local tr=${PUSH_GATE_TESTRUNS:-$(dirname "$self")/testruns}
+  [ -x "$tr" ] || tr=$HOME/scripts/testruns
+  [ -x "$tr" ] || return 0
+  "$tr" log --project "$repo" --label "$1" --exit "$2" --seconds "$3" --offset "$4" --since "$5" --commit "$sha" \
+    --runner push-gate "$log" >/dev/null 2>&1 || true
+}
+
+waste_log() {   # waste_log KIND SHA SECONDS WHY
+  local f=${PUSH_GATE_WASTE_LOG:-$HOME/.local/state/push-gate/waste.tsv}
+  { mkdir -p "$(dirname "$f")" && printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$repo" "$2" "$1" "${3:-0}" "$4" >> "$f"; } 2>/dev/null || true
+}
+
+refused=0 tested=0 tested_secs=0
+for ((idx = 0; idx < ${#shas[@]}; idx++)); do run_plan "$idx" || refused=1; done
+if (( ! refused )) && ! moved; then
+  refused=1; (( tested )) && waste_log refused-after-tests "${shas[0]}" "$tested_secs" "the branch moved here while its tests ran"
+fi
+if (( ! refused && tested )) && ! origin_moved "while its tests ran"; then
+  refused=1; waste_log refused-after-tests "${shas[0]}" "$tested_secs" "GitHub's branch moved while its tests ran"
+fi
+if (( refused )); then echo "  The Mac's load at this refusal: $(mac_load)." >&2; title refused; else title "done"; fi
+# Reload after a tested commit (v25; Max, 2026-12-07: «It should reload after every successfully tested commit.»): once
+# the commit passed, local-apps restarts every running app whose code on disk is newer than what it serves, and
+# releases the released tools. "reload --hook" returns at once; the reload runs in its own session. A Mac without
+# local-apps skips it; PUSH_GATE_LOCAL_APPS names another copy (the tests use a stub).
+if (( ! refused )); then
+  la=${PUSH_GATE_LOCAL_APPS:-$HOME/scripts/local-apps}
+  if [ -x "$la" ]; then
+    # a push: the reload waits until this "git push" ended, so origin holds the commit an app's release looks for (v27)
+    after=(); [ "$mode" = hook ] && find_push && after=(--after-pid "$push_pid")
+    if "$la" reload --hook ${after[@]+"${after[@]}"} >/dev/null 2>&1; then echo "push-gate: tested, so local-apps reloads every app whose code changed (in the background)." >&2
+    else echo "push-gate: tested; local-apps reload --hook failed to start (run it by hand: $la reload)." >&2; fi
+  fi
+fi
+exit $refused
+}

@@ -1,0 +1,4 @@
+#!/bin/sh
+# push-gate hook (magzim21/utilities push-gate-install): a push is refused unless this repository's full test suite passed
+# on exactly the commit pushed, in a temporary worktree of it. Never git push --no-verify.
+exec "$(dirname "$0")/push-gate" "$@" -- true
