@@ -31,23 +31,11 @@ jobs:
 
   git-tag-release:
     name: Create git semantic tag
-    runs-on: ubuntu-latest
     needs:
       - tests
+    if: github.event_name == 'push' && github.ref == 'refs/heads/prod'
     permissions:
-      contents: write # to be able to publish a GitHub release
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Setup Node.js for semantic-release
-        uses: actions/setup-node@v4
-        with:
-          node-version: "lts/*"
-      - name: Create a semanitc git tag if needed
-        # env:
-        # GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }} # TODO / remove this
-        run: |
-          npx semantic-release
-          echo "#### Created a git tag ${{ needs.next-version.outputs.semver_tag }} 🐙" | tee -a $GITHUB_STEP_SUMMARY
+      contents: write # to push the git tag
+    # The shared tagger tags exactly the commit this run tested (codelawcorp/template scripts/semver-tag);
+    # npx semantic-release skipped the tag, green, when another push landed during the tests (2026-12-13).
+    uses: codelawcorp/template/.github/workflows/semver-tag.yaml@prod
